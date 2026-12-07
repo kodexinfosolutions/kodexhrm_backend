@@ -462,8 +462,8 @@ export class HrController {
 
   @Post('increment')
   @Permissions(Permission.HR_PAYROLL_MANAGE)
-  createIncrement(@Body() dto: any) {
-    return this.hrService.createIncrement(dto);
+  createIncrement(@Body() dto: any, @Req() req: any) {
+    return this.hrService.createIncrement(dto, req.user?.email);
   }
 
   @Get('increment/history/:staffId')
@@ -483,14 +483,14 @@ export class HrController {
 
   @Put('increment/:id/approve')
   @Permissions(Permission.HR_PAYROLL_APPROVE)
-  approveIncrement(@Param('id') id: string, @Body() dto: any) {
-    return this.hrService.approveIncrement(id, dto);
+  approveIncrement(@Param('id') id: string, @Body() dto: any, @Req() req: any) {
+    return this.hrService.approveIncrement(id, dto, req.user?.email);
   }
 
   @Put('increment/:id/reject')
   @Permissions(Permission.HR_PAYROLL_APPROVE)
-  rejectIncrement(@Param('id') id: string, @Body() dto: any) {
-    return this.hrService.rejectIncrement(id, dto);
+  rejectIncrement(@Param('id') id: string, @Body() dto: any, @Req() req: any) {
+    return this.hrService.rejectIncrement(id, dto, req.user?.email);
   }
 
   // ═══════════════════════════════════════════════

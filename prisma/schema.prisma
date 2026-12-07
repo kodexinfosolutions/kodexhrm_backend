@@ -1,6 +1,7 @@
 datasource db {
-  provider = "postgresql"
-  url      = env("DATABASE_URL")
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
 }
 
 generator client {
@@ -92,6 +93,39 @@ enum PaymentStatus {
   CANCELLED
 }
 
+enum HolidayType {
+  NATIONAL
+  FESTIVAL
+  COMPANY
+  WEEKLY
+  OPTIONAL
+}
+
+enum OvertimeType {
+  REGULAR
+  SUNDAY
+  HOLIDAY
+}
+
+enum OvertimeStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  PAID
+}
+
+enum SalaryPolicyType {
+  STANDARD
+  SPECIAL_8H_CAP
+}
+
+enum SalaryCalcStatus {
+  PENDING
+  CALCULATED
+  APPROVED
+  PAID
+}
+
 // ═══════════════════════════════════════════════
 // USER & AUTH
 // ═══════════════════════════════════════════════
@@ -148,21 +182,24 @@ model Machinery {
 // ═══════════════════════════════════════════════
 
 model Shift {
-  id              String                   @id @default(uuid())
-  name            String
-  code            String                   @unique
-  startTime       String                   // e.g. "08:00"
-  endTime         String                   // e.g. "17:00"
-  breakDuration   Int                      @default(60) // minutes
-  gracePeriod     Int                      @default(15) // minutes
-  weeklyOff       String                   @default("SUNDAY") // e.g. "SUNDAY" or JSON array
-  isNightShift    Boolean                  @default(false)
-  departmentId    String?
-  isActive        Boolean                  @default(true)
-  createdAt       DateTime                 @default(now())
-  updatedAt       DateTime                 @updatedAt
+  id                  String                   @id @default(uuid())
+  name                String
+  code                String                   @unique
+  startTime           String                   // e.g. "08:00"
+  endTime             String                   // e.g. "17:00"
+  totalWorkingHours   Float                    @default(8)
+  breakDuration       Int                      @default(60) // minutes
+  gracePeriod         Int                      @default(60) // minutes
+  overtimeEligible    Boolean                  @default(true)
+  overtimeHours       Float                    @default(0)
+  weeklyOff           String                   @default("SUNDAY") // e.g. "SUNDAY" or JSON array
+  isNightShift        Boolean                  @default(false)
+  departmentId        String?
+  isActive            Boolean                  @default(true)
+  createdAt           DateTime                 @default(now())
+  updatedAt           DateTime                 @updatedAt
 
-  assignments     EmployeeShiftAssignment[]
+  assignments         EmployeeShiftAssignment[]
 }
 
 model EmployeeShiftAssignment {
@@ -255,6 +292,11 @@ model Staff {
   loans                 StaffLoan[] @relation("StaffLoans")
   documents             StaffDocument[]
   esslMapping           ESSLStaffMapping?
+  overtimeRecords       OvertimeRecord[]
+  salaryPolicies        EmployeeSalaryPolicy[]
+  salaryTransactions    SalaryTransaction[]
+  salaryCalculationLogs SalaryCalculationLog[]
+  festivalAdjustments   FestivalAdjustmentEmployee[]
 
   createdAt             DateTime      @default(now())
   updatedAt             DateTime      @updatedAt
@@ -342,22 +384,33 @@ model EmployeeSalaryStructure {
 // ═══════════════════════════════════════════════
 
 model Attendance {
-  id            String           @id @default(uuid())
-  staffId       String
-  date          DateTime         @db.Date
-  status        AttendanceStatus @default(PRESENT)
-  checkIn       String?          // "08:05"
-  checkOut      String?          // "17:10"
-  punchMethod   PunchMethod?
-  workingHours  Float?           // actual worked hours
-  overtimeHours Float?           @default(0) // OT hours
-  lateMinutes   Int?             @default(0)
-  earlyMinutes  Int?             @default(0)
-  isLate        Boolean          @default(false)
-  isEarlyOut    Boolean          @default(false)
-  remarks       String?
-  isESSLSync    Boolean          @default(false)
-  shiftCode     String?
+  id                   String           @id @default(uuid())
+  staffId              String
+  date                 DateTime         @db.Date
+  status               AttendanceStatus @default(PRESENT)
+  checkIn              String?          // "08:05"
+  checkOut             String?          // "17:10"
+  punchMethod          PunchMethod?
+  workingHours         Float?           // actual worked hours
+  requiredHours        Float            @default(8)
+  overtimeHours        Float?           @default(0) // OT hours
+  lateMinutes          Int?             @default(0)
+  earlyMinutes         Int?             @default(0)
+  graceUsedMinutes     Int              @default(0)
+  graceEligible        Boolean          @default(true)
+  festivalAdjustmentId String?
+  isSundayWork         Boolean          @default(false)
+  isHolidayWork        Boolean          @default(false)
+  salaryStatus         SalaryCalcStatus @default(PENDING)
+  correctionRequested  Boolean          @default(false)
+  correctionReason     String?
+  correctionApprovedBy String?
+  correctionApprovedAt DateTime?
+  isLate               Boolean          @default(false)
+  isEarlyOut           Boolean          @default(false)
+  remarks              String?
+  isESSLSync           Boolean          @default(false)
+  shiftCode            String?
 
   staff         Staff            @relation(fields: [staffId], references: [id], onDelete: Cascade)
 
@@ -800,4 +853,204 @@ model Payslip {
 
   @@index([staffId, month])
   @@index([type])
+}
+
+// ═══════════════════════════════════════════════
+// DYNAMIC HR RULES: SETTINGS, HOLIDAYS, FESTIVAL, OT, POLICIES & AUDIT
+// ═══════════════════════════════════════════════
+
+model HrSetting {
+  id                            String   @id @default(uuid())
+  key                           String   @unique @default("DEFAULT")
+  gracePeriodMinutes            Int      @default(60)
+  graceBonusAmount              Float    @default(500)
+  regularShiftHours             Float    @default(8)
+  regularOvertimeEnabled        Boolean  @default(true)
+  regularOvertimeRateMultiplier Float    @default(1)
+  sundayOtThresholdHours        Float    @default(7)
+  sundayOtPayableHours          Float    @default(8)
+  sundayOtExtraHoursPolicy      String   @default("ADD_EXTRA") // CAP_AT_PAYABLE | ADD_EXTRA | CAP_AT_MAX
+  sundayOtMaxPayableHours       Float?
+  festivalCarryForwardEnabled   Boolean  @default(true)
+  holidayOtMultiplier           Float    @default(1)
+  paidHolidayRegularPay         Boolean  @default(true)
+  timezone                      String   @default("Asia/Kolkata")
+  workingDaysPerMonth           Int      @default(26)
+  specialEmployeeIds            Json     @default("[]")
+  updatedBy                     String?
+  createdAt                     DateTime @default(now())
+  updatedAt                     DateTime @updatedAt
+
+  @@map("hr_settings")
+}
+
+model Holiday {
+  id                String      @id @default(uuid())
+  name              String
+  date              DateTime    @db.Date
+  type              HolidayType @default(FESTIVAL)
+  isPaid            Boolean     @default(true)
+  isOptionalWorking Boolean     @default(false)
+  allowOvertime     Boolean     @default(true)
+  overtimeMultiplier Float      @default(1)
+  description       String?
+  isActive          Boolean     @default(true)
+  createdAt         DateTime    @default(now())
+  updatedAt         DateTime    @updatedAt
+
+  @@unique([date, name])
+  @@index([date])
+  @@map("holidays")
+}
+
+model FestivalAdjustment {
+  id                       String                       @id @default(uuid())
+  festivalName             String
+  festivalDate             DateTime                     @db.Date
+  nextWorkingDate          DateTime                     @db.Date
+  normalHours              Float                        @default(8)
+  earlyDepartureHours      Float                        @default(1)
+  festivalDayRequiredHours Float                        @default(7)
+  nextDayRequiredHours     Float                        @default(9)
+  appliesToAll             Boolean                      @default(false)
+  department               String?
+  isApplied                Boolean                      @default(false)
+  appliedAt                DateTime?
+  createdBy                String?
+  notes                    String?
+  employees                FestivalAdjustmentEmployee[]
+  createdAt                DateTime                     @default(now())
+  updatedAt                DateTime                     @updatedAt
+
+  @@unique([festivalDate, festivalName])
+  @@index([festivalDate])
+  @@index([nextWorkingDate])
+  @@map("festival_adjustments")
+}
+
+model FestivalAdjustmentEmployee {
+  id                   String             @id @default(uuid())
+  adjustmentId         String
+  staffId              String
+  appliedOnFestivalDay Boolean            @default(false)
+  appliedOnNextDay     Boolean            @default(false)
+
+  adjustment           FestivalAdjustment @relation(fields: [adjustmentId], references: [id], onDelete: Cascade)
+  staff                Staff              @relation(fields: [staffId], references: [id], onDelete: Cascade)
+
+  @@unique([adjustmentId, staffId])
+  @@map("festival_adjustment_employees")
+}
+
+model OvertimeRecord {
+  id              String         @id @default(uuid())
+  staffId         String
+  date            DateTime       @db.Date
+  month           String         // YYYY-MM
+  type            OvertimeType   @default(REGULAR)
+  actualHours     Float
+  payableHours    Float
+  hourlyRate      Float          @default(0)
+  amount          Float          @default(0)
+  status          OvertimeStatus @default(PENDING)
+  approvedBy      String?
+  approvedAt      DateTime?
+  rejectionReason String?
+  isPaid          Boolean        @default(false)
+  payrollId       String?
+  notes           String?
+
+  staff           Staff          @relation(fields: [staffId], references: [id], onDelete: Cascade)
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+
+  @@unique([staffId, date, type])
+  @@index([month, status])
+  @@map("overtime_records")
+}
+
+model SalaryPolicy {
+  id                     String                 @id @default(uuid())
+  name                   String                 @unique
+  code                   String                 @unique
+  policyType             SalaryPolicyType       @default(STANDARD)
+  maxPayableHoursPerDay  Float?
+  overtimeAllowed        Boolean                @default(true)
+  sundayOtAllowed        Boolean                @default(true)
+  graceBonusAllowed      Boolean                @default(true)
+  description            String?
+  isActive               Boolean                @default(true)
+  employees              EmployeeSalaryPolicy[]
+  createdAt              DateTime               @default(now())
+  updatedAt              DateTime               @updatedAt
+
+  @@map("salary_policies")
+}
+
+model EmployeeSalaryPolicy {
+  id                        String       @id @default(uuid())
+  staffId                   String
+  policyId                  String
+  sundayOtExplicitlyEnabled Boolean      @default(false)
+  isActive                  Boolean      @default(true)
+  assignedBy                String?
+  notes                     String?
+
+  staff                     Staff        @relation(fields: [staffId], references: [id], onDelete: Cascade)
+  policy                    SalaryPolicy @relation(fields: [policyId], references: [id], onDelete: Cascade)
+
+  createdAt                 DateTime     @default(now())
+  updatedAt                 DateTime     @updatedAt
+
+  @@unique([staffId, policyId])
+  @@map("employee_salary_policies")
+}
+
+model SalaryTransaction {
+  id                      String           @id @default(uuid())
+  staffId                 String
+  month                   String
+  payrollId               String?
+  regularHours            Float            @default(0)
+  regularSalary           Float            @default(0)
+  graceBonus              Float            @default(0)
+  regularOvertimeHours    Float            @default(0)
+  regularOvertimeAmount   Float            @default(0)
+  sundayOvertimeHours     Float            @default(0)
+  sundayOvertimeAmount    Float            @default(0)
+  holidayOvertimeHours    Float            @default(0)
+  holidaySalary           Float            @default(0)
+  festivalAdjustmentHours Float            @default(0)
+  leaveDeductions         Float            @default(0)
+  otherDeductions         Float            @default(0)
+  totalSalary             Float            @default(0)
+  totalDeductions         Float            @default(0)
+  netPayableSalary        Float            @default(0)
+  policyApplied           String           @default("STANDARD")
+  breakdown               Json
+  status                  SalaryCalcStatus @default(CALCULATED)
+
+  staff                   Staff            @relation(fields: [staffId], references: [id], onDelete: Cascade)
+  createdAt               DateTime         @default(now())
+  updatedAt               DateTime         @updatedAt
+
+  @@unique([staffId, month])
+  @@index([month])
+  @@map("salary_transactions")
+}
+
+model SalaryCalculationLog {
+  id          String   @id @default(uuid())
+  staffId     String
+  month       String
+  action      String
+  policyType  String
+  details     Json
+  performedBy String?
+
+  staff       Staff    @relation(fields: [staffId], references: [id], onDelete: Cascade)
+  createdAt   DateTime @default(now())
+
+  @@index([staffId, month])
+  @@map("salary_calculation_logs")
 }

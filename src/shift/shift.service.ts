@@ -45,8 +45,11 @@ export class ShiftService {
       data: {
         ...dto,
         code: dto.code.trim().toUpperCase(),
+        totalWorkingHours: dto.totalWorkingHours ?? 8,
         breakDuration: dto.breakDuration ?? 60,
-        gracePeriod: dto.gracePeriod ?? 15,
+        gracePeriod: dto.gracePeriod ?? 60,
+        overtimeEligible: dto.overtimeEligible ?? true,
+        overtimeHours: dto.overtimeHours ?? 0,
         weeklyOff: dto.weeklyOff ?? 'SUNDAY',
         isNightShift: dto.isNightShift ?? false,
       },

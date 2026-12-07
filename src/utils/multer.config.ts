@@ -1,10 +1,10 @@
 import { diskStorage } from 'multer';
-import { extname } from 'path';
+import { extname, join } from 'path';
 
 export const multerConfig = {
   storage: diskStorage({
     destination: (req, file, cb) => {
-      const folder = process.env.STUDENT_DOCS_PATH || 'D:/Student_Documents';
+      const folder = process.env.STUDENT_DOCS_PATH || join(process.cwd(), 'uploads/student_documents');
       cb(null, folder);
     },
 

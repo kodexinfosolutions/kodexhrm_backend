@@ -85,23 +85,26 @@ const DEFAULT_FEE_RECEIPT_FIELDS = {
   uniformFee: { label: 'Uniform Fee', enabled: false, order: 10 },
 };
 
+const SETTINGS_CACHE_TTL_MS = 60_000;
+
 @Injectable()
 export class SettingsService {
+  private adminSettingsCache: {
+    data: ReturnType<SettingsService['buildAdminSettingsResponse']> | typeof DEFAULT_SETTINGS;
+    expiresAt: number;
+  } | null = null;
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly rolePermissionsService: RolePermissionsService,
   ) {}
 
-  async getAdminSettings() {
-    const row = await this.prisma.appSetting.findUnique({
-      where: { key: SETTINGS_KEY },
-    });
-
-    if (!row) return DEFAULT_SETTINGS;
+  private buildAdminSettingsResponse(rawValue: Record<string, unknown> | undefined) {
+    if (!rawValue) return DEFAULT_SETTINGS;
 
     const merged = {
       ...DEFAULT_SETTINGS,
-      ...(row.value as Record<string, unknown>),
+      ...rawValue,
     };
 
     // Keep legacy data backward compatible by rewriting old school names to enterprise standards
@@ -131,6 +134,28 @@ export class SettingsService {
         (merged as Record<string, unknown>).documentAssets,
       ),
     };
+  }
+
+  async getAdminSettings() {
+    const now = Date.now();
+    if (this.adminSettingsCache && this.adminSettingsCache.expiresAt > now) {
+      return this.adminSettingsCache.data;
+    }
+
+    const row = await this.prisma.appSetting.findUnique({
+      where: { key: SETTINGS_KEY },
+    });
+
+    const data = this.buildAdminSettingsResponse(
+      row?.value as Record<string, unknown> | undefined,
+    );
+
+    this.adminSettingsCache = {
+      data,
+      expiresAt: now + SETTINGS_CACHE_TTL_MS,
+    };
+
+    return data;
   }
 
   async updateAdminSettings(
@@ -218,6 +243,8 @@ export class SettingsService {
         value: finalValue,
       },
     });
+
+    this.adminSettingsCache = null;
 
     return {
       key: saved.key,

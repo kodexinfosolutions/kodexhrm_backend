@@ -1906,29 +1906,473 @@ export class HrService {
     query: { month?: string; staffId?: string; status?: string },
     requester?: RequestUser,
   ) {
-    const where: any = {};
-    if (query.month) where.month = query.month;
     const effectiveStaffId = this.ensureOwnStaffId(query.staffId, requester);
-    if (effectiveStaffId) where.staffId = effectiveStaffId;
-    if (query.status) where.status = query.status;
-    return this.prisma.payroll.findMany({
-      where,
-      include: {
-        staff: {
-          select: {
-            id: true,
-            name: true,
-            employeeId: true,
-            department: true,
-            designation: true,
-            category: true,
-            paymentMode: true,
-            staffStatutory: true,
-          },
+    const month = query.month || new Date().toISOString().slice(0, 7);
+    const [y, m] = month.split('-').map(Number);
+    const startDate = new Date(y, m - 1, 1);
+    const endDate = new Date(y, m, 1);
+
+    const staffWhere: any = {
+      OR: [{ isActive: true }, { relievingDate: { gte: startDate } }],
+    };
+    if (effectiveStaffId) staffWhere.id = effectiveStaffId;
+
+    const [
+      statutorySettings,
+      staffList,
+      existingPayrolls,
+      allAttendances,
+      approvedLeaves,
+      approvedBonuses,
+      activeLoans,
+      activeAdvances,
+    ] = await Promise.all([
+      this.getStatutorySettings(),
+      this.prisma.staff.findMany({
+        where: staffWhere,
+        include: {
+          staffStatutory: true,
+          salaryStructures: { where: { isCurrent: true }, include: { component: true } },
         },
-      },
-      orderBy: { createdAt: 'desc' },
+        orderBy: { name: 'asc' },
+      }),
+      this.prisma.payroll.findMany({
+        where: {
+          month,
+          ...(effectiveStaffId ? { staffId: effectiveStaffId } : {}),
+        },
+      }),
+      this.prisma.attendance.findMany({
+        where: {
+          date: { gte: startDate, lt: endDate },
+          ...(effectiveStaffId ? { staffId: effectiveStaffId } : {}),
+        },
+      }),
+      this.prisma.leaveApplication.findMany({
+        where: {
+          status: 'APPROVED',
+          fromDate: { lt: endDate },
+          toDate: { gte: startDate },
+          ...(effectiveStaffId ? { staffId: effectiveStaffId } : {}),
+        },
+        include: { leaveType: true },
+      }),
+      this.prisma.bonusRecord.findMany({
+        where: {
+          bonusMonth: month,
+          approvalStatus: 'APPROVED',
+          ...(effectiveStaffId ? { staffId: effectiveStaffId } : {}),
+        },
+      }),
+      this.prisma.staffLoan.findMany({
+        where: {
+          status: 'ACTIVE',
+          ...(effectiveStaffId ? { staffId: effectiveStaffId } : {}),
+        },
+      }),
+      this.prisma.staffAdvance.findMany({
+        where: {
+          status: { in: ['DISBURSED', 'REPAYING'] },
+          balanceRemaining: { gt: 0 },
+          ...(effectiveStaffId ? { staffId: effectiveStaffId } : {}),
+        },
+      }),
+    ]);
+
+    const existingMap = new Map(existingPayrolls.map((p) => [p.staffId, p]));
+    const attendanceMap = new Map<string, typeof allAttendances>();
+    for (const a of allAttendances) {
+      const list = attendanceMap.get(a.staffId) || [];
+      list.push(a);
+      attendanceMap.set(a.staffId, list);
+    }
+
+    const leaveMap = new Map<string, typeof approvedLeaves>();
+    for (const l of approvedLeaves) {
+      const list = leaveMap.get(l.staffId) || [];
+      list.push(l);
+      leaveMap.set(l.staffId, list);
+    }
+
+    const bonusMap = new Map<string, typeof approvedBonuses>();
+    for (const b of approvedBonuses) {
+      const list = bonusMap.get(b.staffId) || [];
+      list.push(b);
+      bonusMap.set(b.staffId, list);
+    }
+
+    const loanMap = new Map<string, typeof activeLoans>();
+    for (const loan of activeLoans) {
+      const list = loanMap.get(loan.staffId) || [];
+      list.push(loan);
+      loanMap.set(loan.staffId, list);
+    }
+
+    const advanceMap = new Map<string, typeof activeAdvances>();
+    for (const adv of activeAdvances) {
+      const list = advanceMap.get(adv.staffId) || [];
+      list.push(adv);
+      advanceMap.set(adv.staffId, list);
+    }
+
+    const totalSalaryDays = 30;
+    const rows = staffList.map((staff) => {
+      const existing = existingMap.get(staff.id);
+      const statutory = staff.staffStatutory;
+      const attendances = attendanceMap.get(staff.id) || [];
+      const staffLeaves = leaveMap.get(staff.id) || [];
+
+      let attendedDays = 0;
+      let overtimeHours = 0;
+      let lopDays = 0;
+      let leaveWithWages = 0;
+      let holidays = 0;
+
+      for (const a of attendances) {
+        if (
+          a.status === AttendanceStatus.PRESENT ||
+          a.status === AttendanceStatus.LATE
+        ) {
+          attendedDays += 1;
+        } else if (a.status === AttendanceStatus.HALF_DAY) {
+          attendedDays += 0.5;
+          lopDays += 0.5;
+        } else if (a.status === AttendanceStatus.ABSENT) {
+          lopDays += 1;
+        } else if (
+          a.status === AttendanceStatus.HOLIDAY ||
+          a.status === AttendanceStatus.WEEKLY_OFF
+        ) {
+          holidays += 1;
+        } else if (a.status === AttendanceStatus.ON_LEAVE) {
+          const attDate = new Date(a.date).getTime();
+          const matchedLeave = staffLeaves.find(
+            (l) =>
+              new Date(l.fromDate).getTime() <= attDate &&
+              new Date(l.toDate).getTime() >= attDate,
+          );
+          if (matchedLeave?.leaveType?.code === 'EL') {
+            leaveWithWages += 1;
+          } else if (matchedLeave?.leaveType?.code === 'LOP') {
+            lopDays += 1;
+          } else {
+            attendedDays += 1;
+          }
+        }
+
+        if (a.overtimeHours && a.overtimeHours > 0) {
+          overtimeHours += a.overtimeHours;
+        }
+      }
+
+      if (attendances.length === 0) {
+        attendedDays = totalSalaryDays;
+        lopDays = 0;
+      }
+
+      if (existing?.lopCancelled) {
+        lopDays = 0;
+      }
+      const paidDays = Math.max(0, totalSalaryDays - lopDays);
+
+      const storedGross = statutory?.grossSalary ?? staff.salary ?? 0;
+      let basicSalary = 0;
+      let da = 0;
+      let hra = 0;
+      let conveyanceAllowance = 0;
+      let medicalAllowance = 0;
+      let foodAllowance = 0;
+      let otherAllowances = 0;
+      let attendanceBonus = 0;
+      let busFareAllowance = 0;
+      let overtimeRate = 80;
+
+      const earningsBreakdown: Record<string, number> = {};
+      const deductionsBreakdown: Record<string, number> = {};
+
+      if (staff.salaryStructures && staff.salaryStructures.length > 0) {
+        for (const item of staff.salaryStructures) {
+          const comp = item.component;
+          if (!comp) continue;
+          let val = item.amount;
+          if (item.calculationType === 'PERCENTAGE_OF_GROSS') {
+            val = Math.round((storedGross * item.percentage) / 100);
+          }
+
+          if (comp.type === 'EARNING') {
+            earningsBreakdown[comp.code] = val;
+            if (comp.code === 'BASIC') basicSalary = val;
+            else if (comp.code === 'DA') da = val;
+            else if (comp.code === 'HRA') hra = val;
+            else if (comp.code === 'CONVEYANCE') conveyanceAllowance = val;
+            else if (comp.code === 'MEDICAL') medicalAllowance = val;
+            else if (comp.code === 'FOOD') foodAllowance = val;
+            else if (comp.code === 'ATTN_BONUS') attendanceBonus = val;
+            else if (comp.code === 'BUS_FARE') busFareAllowance = val;
+            else if (comp.code === 'OVERTIME') overtimeRate = item.amount || 80;
+            else otherAllowances += val;
+          } else {
+            deductionsBreakdown[comp.code] = val;
+          }
+        }
+
+        if (basicSalary > 0) {
+          for (const item of staff.salaryStructures) {
+            if (
+              item.calculationType === 'PERCENTAGE_OF_BASIC' &&
+              item.component?.type === 'EARNING'
+            ) {
+              const val = Math.round((basicSalary * item.percentage) / 100);
+              earningsBreakdown[item.component.code] = val;
+              if (item.component.code === 'DA') da = val;
+            }
+          }
+          for (const item of staff.salaryStructures) {
+            if (
+              item.calculationType === 'PERCENTAGE_OF_BASIC' &&
+              item.component?.type === 'DEDUCTION'
+            ) {
+              const isPf =
+                item.component?.code === 'PF' ||
+                item.component?.name?.toUpperCase().includes('PROVIDENT');
+              const baseAmt = isPf ? basicSalary + da : basicSalary;
+              const val = Math.round((baseAmt * item.percentage) / 100);
+              deductionsBreakdown[item.component.code] = val;
+            }
+          }
+        }
+      }
+
+      if (basicSalary === 0) {
+        basicSalary = Math.round(
+          (storedGross * (statutorySettings.basicRate || 50)) / 100,
+        );
+        earningsBreakdown['BASIC'] = basicSalary;
+      }
+      if (hra === 0) {
+        hra = Math.round(
+          (storedGross * (statutorySettings.hraRate || 30)) / 100,
+        );
+        earningsBreakdown['HRA'] = hra;
+      }
+      if (da === 0 && !earningsBreakdown['DA']) {
+        da = Math.round(basicSalary * 0.1);
+        earningsBreakdown['DA'] = da;
+      }
+      if (conveyanceAllowance === 0 && !earningsBreakdown['CONVEYANCE']) {
+        conveyanceAllowance = 800;
+        earningsBreakdown['CONVEYANCE'] = 800;
+      }
+      if (foodAllowance === 0 && !earningsBreakdown['FOOD']) {
+        foodAllowance = 1000;
+        earningsBreakdown['FOOD'] = 1000;
+      }
+      if (attendanceBonus === 0 && attendedDays >= 25) {
+        attendanceBonus = 500;
+        earningsBreakdown['ATTN_BONUS'] = 500;
+      }
+
+      const overtimeAmount = Math.round(overtimeHours * overtimeRate);
+      if (overtimeAmount > 0) {
+        earningsBreakdown['OVERTIME'] = overtimeAmount;
+      }
+
+      const staffBonuses = bonusMap.get(staff.id) || [];
+      const approvedBonusTotal = staffBonuses.reduce(
+        (sum, b) => sum + b.amount,
+        0,
+      );
+
+      const monthlyGrossFull =
+        basicSalary +
+        da +
+        hra +
+        conveyanceAllowance +
+        medicalAllowance +
+        foodAllowance +
+        otherAllowances +
+        attendanceBonus +
+        busFareAllowance;
+      const grossSalary =
+        monthlyGrossFull + overtimeAmount + approvedBonusTotal;
+
+      const perDayGross = grossSalary / totalSalaryDays;
+      const lopDeduction = existing?.lopCancelled
+        ? 0
+        : Math.round(lopDays * perDayGross);
+
+      let pfDeduction = 0;
+      let employerPfContribution = 0;
+      const pfBase = basicSalary + da;
+      const pfEligible = statutory
+        ? statutory.pfEnabled !== false && !statutory.isStipend
+        : false;
+      if (statutorySettings.pfEnabled && pfEligible) {
+        const pfWage = Math.min(pfBase, statutorySettings.pfWageLimit);
+        pfDeduction = Math.round(
+          (pfWage * statutorySettings.pfEmployeeRate) / 100,
+        );
+        employerPfContribution = Math.round(
+          (pfWage * statutorySettings.pfEmployerRate) / 100,
+        );
+      }
+
+      let esiDeduction = 0;
+      let employerEsiContribution = 0;
+      const esiBase = basicSalary + da + hra;
+      const dailyEsiWage = esiBase / totalSalaryDays;
+      const esiEligible = statutory
+        ? statutory.esiEnabled !== false && !statutory.isStipend
+        : false;
+      if (
+        statutorySettings.esiEnabled &&
+        esiEligible &&
+        dailyEsiWage >= statutorySettings.esiDailyWageThreshold &&
+        esiBase <= statutorySettings.esiWageLimit
+      ) {
+        esiDeduction = Math.round(
+          (esiBase * statutorySettings.esiEmployeeRate) / 100,
+        );
+        employerEsiContribution = Math.round(
+          (esiBase * statutorySettings.esiEmployerRate) / 100,
+        );
+      }
+
+      const ptDeduction =
+        statutorySettings.ptEnabled && grossSalary > 0
+          ? statutorySettings.ptAmount
+          : 0;
+
+      let loanEMIDeduction = 0;
+      for (const loan of loanMap.get(staff.id) || []) {
+        const skipMonths = JSON.parse(loan.skipMonths || '[]');
+        if (!skipMonths.includes(month)) {
+          loanEMIDeduction += loan.emiAmount;
+        }
+      }
+
+      let fixedAdvanceFromReq = 0;
+      let salaryAdvanceDeduction = 0;
+      let otherAdvanceFromReq = 0;
+      for (const adv of advanceMap.get(staff.id) || []) {
+        const deduction = Math.min(adv.monthlyDeduction, adv.balanceRemaining);
+        const advType = String(adv.type || '').toUpperCase();
+        if (advType.includes('FIXED')) fixedAdvanceFromReq += deduction;
+        else if (advType.includes('SALARY')) salaryAdvanceDeduction += deduction;
+        else otherAdvanceFromReq += deduction;
+      }
+
+      const fixedAdvanceDeduction = loanEMIDeduction + fixedAdvanceFromReq;
+      const transportDeduction = deductionsBreakdown['TRANSPORT'] || 0;
+      const lunchDeduction = deductionsBreakdown['LUNCH'] || 0;
+      const otherDeductions = deductionsBreakdown['OTHER_DEDUCTION'] || 0;
+      const tdsDeduction = deductionsBreakdown['TDS'] || 0;
+      const otherAdvanceDeduction =
+        otherAdvanceFromReq +
+        ptDeduction +
+        tdsDeduction +
+        transportDeduction +
+        lunchDeduction +
+        otherDeductions;
+
+      const advanceDeduction =
+        fixedAdvanceFromReq + salaryAdvanceDeduction + otherAdvanceFromReq;
+
+      const totalDeductions =
+        lopDeduction +
+        pfDeduction +
+        esiDeduction +
+        ptDeduction +
+        tdsDeduction +
+        transportDeduction +
+        lunchDeduction +
+        loanEMIDeduction +
+        advanceDeduction +
+        otherDeductions;
+
+      const netSalary = Math.max(0, grossSalary - totalDeductions);
+      const netPayRounded = Math.round(netSalary);
+      const ctc = Math.round(
+        grossSalary + employerPfContribution + employerEsiContribution,
+      );
+      const bonusIncentive = approvedBonusTotal + attendanceBonus;
+      const extraAllowance = overtimeAmount + busFareAllowance;
+
+      return {
+        id: existing?.id || `live-${staff.id}-${month}`,
+        isLivePreview: !existing,
+        staffId: staff.id,
+        month,
+        basicSalary,
+        da,
+        hra,
+        conveyanceAllowance,
+        medicalAllowance,
+        foodAllowance,
+        otherAllowances,
+        attendanceBonus,
+        overtimeHours,
+        overtimeAmount,
+        busFareAllowance,
+        approvedBonus: approvedBonusTotal,
+        bonusIncentive,
+        extraAllowance,
+        grossSalary,
+        totalSalaryDays,
+        attendedDays,
+        leaveWithWages,
+        holidays,
+        paidDays,
+        lopDays,
+        lopDeduction,
+        lopCancelled: existing?.lopCancelled || false,
+        permissionHoursUsed: existing?.permissionHoursUsed || 0,
+        permissionLopDays: existing?.permissionLopDays || 0,
+        permissionLopDeduction: existing?.permissionLopDeduction || 0,
+        pfBase,
+        esiBase,
+        pfDeduction,
+        esiDeduction,
+        psfDeduction: 0,
+        ptDeduction,
+        tdsDeduction,
+        employerPfContribution,
+        employerEsiContribution,
+        ctc,
+        transportDeduction,
+        lunchDeduction,
+        loanEMIDeduction,
+        advanceDeduction,
+        fixedAdvanceDeduction,
+        salaryAdvanceDeduction,
+        otherAdvanceDeduction,
+        otherDeductions,
+        totalDeductions,
+        netSalary,
+        netPayRounded,
+        bankCreditAmount: netPayRounded,
+        paymentMode: staff.paymentMode || 'BANK_TRANSFER',
+        paymentDate: existing?.paymentDate || null,
+        earningsBreakdown,
+        deductionsBreakdown,
+        status: existing?.status || 'live',
+        staff: {
+          id: staff.id,
+          name: staff.name,
+          employeeId: staff.employeeId,
+          department: staff.department,
+          designation: staff.designation,
+          category: staff.category,
+          paymentMode: staff.paymentMode,
+          staffStatutory: staff.staffStatutory,
+        },
+      };
     });
+
+    if (query.status) {
+      return rows.filter((r) => r.status === query.status);
+    }
+    return rows;
   }
 
   async getPayroll(id: string, requester?: RequestUser) {
@@ -1967,14 +2411,7 @@ export class HrService {
   }
 
   async getLOPReport(month: string) {
-    const payrolls = await this.prisma.payroll.findMany({
-      where: { month },
-      include: {
-        staff: {
-          select: { id: true, name: true, employeeId: true, department: true },
-        },
-      },
-    });
+    const payrolls = await this.getPayrolls({ month });
     return payrolls
       .filter((p) => p.lopDays > 0 || p.permissionLopDays > 0)
       .map((p) => ({
@@ -2274,32 +2711,85 @@ export class HrService {
   // ─── SALARY INCREMENT ──────────────────────────
   // ═══════════════════════════════════════════════
 
-  async createIncrement(dto: any) {
+  private async syncSalaryAfterIncrement(
+    tx: any,
+    staffId: string,
+    fromSalary: number,
+    toSalary: number,
+  ) {
+    await tx.staff.update({
+      where: { id: staffId },
+      data: { salary: toSalary },
+    });
+
+    await tx.staffStatutory.upsert({
+      where: { staffId },
+      update: {
+        grossSalary: toSalary,
+        basicSalary: Math.round(toSalary * 0.5),
+      },
+      create: {
+        staffId,
+        grossSalary: toSalary,
+        basicSalary: Math.round(toSalary * 0.5),
+      },
+    });
+
+    // Scale active FIXED earning components in EmployeeSalaryStructure so Payroll,
+    // Payslips, Salary Abstract, and Staff Salary Structure reflect the new salary.
+    const activeStructures = await tx.employeeSalaryStructure.findMany({
+      where: { staffId, isCurrent: true },
+      include: { component: true },
+    });
+
+    const fixedEarnings = activeStructures.filter(
+      (s: any) => s.component?.type === 'EARNING' && s.calculationType === 'FIXED',
+    );
+
+    if (fixedEarnings.length > 0 && fromSalary > 0) {
+      const ratio = toSalary / fromSalary;
+      for (const item of fixedEarnings) {
+        const newAmount = Math.round((item.amount || 0) * ratio);
+        await tx.employeeSalaryStructure.update({
+          where: { id: item.id },
+          data: { amount: newAmount },
+        });
+      }
+    }
+  }
+
+  async createIncrement(dto: any, adminEmail?: string) {
     const staff = await this.prisma.staff.findUnique({
       where: { id: dto.staffId },
     });
     if (!staff) throw new NotFoundException('Staff not found');
+    const fromSalary = parseFloat(dto.fromSalary ?? staff.salary ?? 0);
     const toSalary = parseFloat(dto.toSalary);
 
-    return this.prisma.salaryIncrement.create({
-      data: {
-        staffId: dto.staffId,
-        fromSalary: parseFloat(dto.fromSalary),
-        toSalary: toSalary,
-        // convert this to float
-        incrementAmount: toSalary - parseFloat(dto.fromSalary),
-        incrementDate: new Date(dto.incrementDate),
-        effectiveDate: new Date(dto.effectiveDate),
-        reason: dto.reason,
-        status: 'PENDING',
-      },
-      include: {
-        staff: { select: { id: true, name: true, employeeId: true } },
-      },
+    return this.prisma.$transaction(async (tx) => {
+      await this.syncSalaryAfterIncrement(tx, dto.staffId, fromSalary, toSalary);
+
+      return tx.salaryIncrement.create({
+        data: {
+          staffId: dto.staffId,
+          fromSalary,
+          toSalary,
+          incrementAmount: toSalary - fromSalary,
+          incrementDate: new Date(dto.incrementDate),
+          effectiveDate: new Date(dto.effectiveDate),
+          reason: dto.reason,
+          status: 'APPROVED',
+          approvedBy: adminEmail || dto.approvedBy || 'Admin',
+          approvedAt: new Date(),
+        },
+        include: {
+          staff: { select: { id: true, name: true, employeeId: true, department: true } },
+        },
+      });
     });
   }
 
-  async approveIncrement(id: string, dto: any) {
+  async approveIncrement(id: string, dto: any, adminEmail?: string) {
     const increment = await this.prisma.salaryIncrement.findUnique({
       where: { id },
     });
@@ -2307,31 +2797,29 @@ export class HrService {
     if (increment.status !== 'PENDING')
       throw new BadRequestException('Only pending increments can be approved');
 
-    // Update staff salary to new salary
-    const staff = await this.prisma.staff.findUnique({
-      where: { id: increment.staffId },
-    });
-    if (staff) {
-      await this.prisma.staff.update({
-        where: { id: increment.staffId },
-        data: { salary: increment.toSalary },
-      });
-    }
+    return this.prisma.$transaction(async (tx) => {
+      await this.syncSalaryAfterIncrement(
+        tx,
+        increment.staffId,
+        increment.fromSalary,
+        increment.toSalary,
+      );
 
-    return this.prisma.salaryIncrement.update({
-      where: { id },
-      data: {
-        status: 'APPLIED',
-        approvedBy: dto.approvedBy,
-        approvedAt: new Date(),
-      },
-      include: {
-        staff: { select: { id: true, name: true, employeeId: true } },
-      },
+      return tx.salaryIncrement.update({
+        where: { id },
+        data: {
+          status: 'APPROVED',
+          approvedBy: adminEmail || dto?.approvedBy || 'Admin',
+          approvedAt: new Date(),
+        },
+        include: {
+          staff: { select: { id: true, name: true, employeeId: true, department: true } },
+        },
+      });
     });
   }
 
-  async rejectIncrement(id: string, dto: any) {
+  async rejectIncrement(id: string, dto: any, adminEmail?: string) {
     const increment = await this.prisma.salaryIncrement.findUnique({
       where: { id },
     });

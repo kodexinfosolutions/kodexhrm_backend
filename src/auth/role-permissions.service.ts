@@ -6,6 +6,7 @@ import { DEFAULT_ROLE_PERMISSIONS } from './role-permissions.map';
 
 const ROLE_PERMISSIONS_SETTINGS_KEY = 'auth.rolePermissions';
 const USER_PERMISSION_OVERRIDES_SETTINGS_KEY = 'auth.userPermissionOverrides';
+const PERMISSIONS_CACHE_TTL_MS = 60_000;
 
 type UserPermissionOverride = {
   grants: Permission[];
@@ -16,6 +17,15 @@ type UserPermissionOverridesMap = Record<string, UserPermissionOverride>;
 
 @Injectable()
 export class RolePermissionsService {
+  private rolePermissionsCache: {
+    data: Record<Role, Permission[]>;
+    expiresAt: number;
+  } | null = null;
+  private userOverridesCache: {
+    data: UserPermissionOverridesMap;
+    expiresAt: number;
+  } | null = null;
+
   constructor(private readonly prisma: PrismaService) {}
 
   private normalizePermissionList(list: unknown): Permission[] {
@@ -66,13 +76,24 @@ export class RolePermissionsService {
   }
 
   async getRolePermissionsMap(): Promise<Record<Role, Permission[]>> {
+    const now = Date.now();
+    if (this.rolePermissionsCache && this.rolePermissionsCache.expiresAt > now) {
+      return this.rolePermissionsCache.data;
+    }
+
     const row = await this.prisma.appSetting.findUnique({
       where: { key: ROLE_PERMISSIONS_SETTINGS_KEY },
     });
 
-    if (!row) return DEFAULT_ROLE_PERMISSIONS;
+    const data = !row
+      ? DEFAULT_ROLE_PERMISSIONS
+      : this.normalizeRolePermissions(row.value);
 
-    return this.normalizeRolePermissions(row.value);
+    this.rolePermissionsCache = {
+      data,
+      expiresAt: now + PERMISSIONS_CACHE_TTL_MS,
+    };
+    return data;
   }
 
   async getPermissionsForRole(role: Role): Promise<Permission[]> {
@@ -81,13 +102,24 @@ export class RolePermissionsService {
   }
 
   async getUserPermissionOverridesMap(): Promise<UserPermissionOverridesMap> {
+    const now = Date.now();
+    if (this.userOverridesCache && this.userOverridesCache.expiresAt > now) {
+      return this.userOverridesCache.data;
+    }
+
     const row = await this.prisma.appSetting.findUnique({
       where: { key: USER_PERMISSION_OVERRIDES_SETTINGS_KEY },
     });
 
-    if (!row) return {};
+    const data = !row
+      ? {}
+      : this.normalizeUserPermissionOverrides(row.value);
 
-    return this.normalizeUserPermissionOverrides(row.value);
+    this.userOverridesCache = {
+      data,
+      expiresAt: now + PERMISSIONS_CACHE_TTL_MS,
+    };
+    return data;
   }
 
   async getUserPermissionOverride(
@@ -121,6 +153,11 @@ export class RolePermissionsService {
       },
     });
 
+    this.userOverridesCache = {
+      data: current,
+      expiresAt: Date.now() + PERMISSIONS_CACHE_TTL_MS,
+    };
+
     return normalized;
   }
 
@@ -128,11 +165,14 @@ export class RolePermissionsService {
     id: string | number;
     role: Role;
   }): Promise<Permission[]> {
-    const base = await this.getPermissionsForRole(user.role);
-    if (user.role === Role.ADMIN) return base;
+    if (user.role === Role.ADMIN) {
+      return Object.values(Permission);
+    }
 
-    const userId = String(user.id);
-    const override = await this.getUserPermissionOverride(userId);
+    const [base, override] = await Promise.all([
+      this.getPermissionsForRole(user.role),
+      this.getUserPermissionOverride(String(user.id)),
+    ]);
 
     const revoked = new Set(override.revokes);
     const combined = new Set<Permission>(base.filter((p) => !revoked.has(p)));
@@ -157,6 +197,11 @@ export class RolePermissionsService {
         value: normalized,
       },
     });
+
+    this.rolePermissionsCache = {
+      data: normalized,
+      expiresAt: Date.now() + PERMISSIONS_CACHE_TTL_MS,
+    };
 
     return normalized;
   }

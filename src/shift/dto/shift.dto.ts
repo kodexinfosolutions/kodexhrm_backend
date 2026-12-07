@@ -1,4 +1,4 @@
-import { IsString, IsNotEmpty, IsOptional, IsInt, IsBoolean, Min } from 'class-validator';
+import { IsString, IsNotEmpty, IsOptional, IsInt, IsBoolean, IsNumber, Min } from 'class-validator';
 
 export class CreateShiftDto {
   @IsString()
@@ -17,6 +17,11 @@ export class CreateShiftDto {
   @IsNotEmpty()
   endTime: string; // "17:00"
 
+  @IsNumber()
+  @Min(0)
+  @IsOptional()
+  totalWorkingHours?: number;
+
   @IsInt()
   @Min(0)
   @IsOptional()
@@ -26,6 +31,15 @@ export class CreateShiftDto {
   @Min(0)
   @IsOptional()
   gracePeriod?: number;
+
+  @IsBoolean()
+  @IsOptional()
+  overtimeEligible?: boolean;
+
+  @IsNumber()
+  @Min(0)
+  @IsOptional()
+  overtimeHours?: number;
 
   @IsString()
   @IsOptional()

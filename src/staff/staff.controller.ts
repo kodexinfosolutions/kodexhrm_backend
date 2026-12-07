@@ -18,7 +18,8 @@ import { Permissions } from '../auth/permissions.decorator';
 import { Permission } from '../auth/permission.enum';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { diskStorage } from 'multer';
-import { extname } from 'path';
+import { extname, join } from 'path';
+import { existsSync, mkdirSync } from 'fs';
 import { CreateStaffDocumentDto } from './dto/staff-document.dto';
 
 @Controller('staff')
@@ -130,7 +131,13 @@ export class StaffController {
   @UseInterceptors(
     FileInterceptor('file', {
       storage: diskStorage({
-        destination: process.env.STAFF_DOCS_PATH || 'D:/Hr Module/hr_backend/uploads/staff_documents',
+        destination: (req, file, cb) => {
+          const dest = process.env.STAFF_DOCS_PATH || join(process.cwd(), 'uploads/staff_documents');
+          if (!existsSync(dest)) {
+            mkdirSync(dest, { recursive: true });
+          }
+          cb(null, dest);
+        },
         filename: (req, file, cb) => {
           const uniqueSuffix = `${Date.now()}-${Math.round(Math.random() * 1e9)}`;
           cb(null, `staff-doc-${uniqueSuffix}${extname(file.originalname)}`);
