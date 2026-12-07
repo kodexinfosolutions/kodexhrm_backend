@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { HolidayType } from '@prisma/client';
 
@@ -31,18 +31,27 @@ export class HolidayService {
     overtimeMultiplier?: number;
     description?: string;
   }) {
-    return this.prisma.holiday.create({
-      data: {
-        name: dto.name.trim(),
-        date: new Date(dto.date),
-        type: dto.type ?? HolidayType.FESTIVAL,
-        isPaid: dto.isPaid ?? true,
-        isOptionalWorking: dto.isOptionalWorking ?? false,
-        allowOvertime: dto.allowOvertime ?? true,
-        overtimeMultiplier: dto.overtimeMultiplier ?? 1,
-        description: dto.description,
-      },
-    });
+    try {
+      return await this.prisma.holiday.create({
+        data: {
+          name: dto.name.trim(),
+          date: new Date(dto.date),
+          type: dto.type ?? HolidayType.FESTIVAL,
+          isPaid: dto.isPaid ?? true,
+          isOptionalWorking: dto.isOptionalWorking ?? false,
+          allowOvertime: dto.allowOvertime ?? true,
+          overtimeMultiplier: dto.overtimeMultiplier ?? 1,
+          description: dto.description,
+        },
+      });
+    } catch (err: any) {
+      if (err?.code === 'P2002') {
+        throw new ConflictException(
+          'A holiday with this name already exists on this date',
+        );
+      }
+      throw err;
+    }
   }
 
   async updateHoliday(

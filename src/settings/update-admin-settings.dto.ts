@@ -178,6 +178,10 @@ export class UpdateAdminSettingsDto {
 
   @IsOptional()
   @IsBoolean()
+  enableManualOvertimeEntry?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
   enableFactoryActCompliance?: boolean;
 
   @IsOptional()

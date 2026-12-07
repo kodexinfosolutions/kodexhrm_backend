@@ -10,6 +10,9 @@ import { json, urlencoded, Request, Response, NextFunction } from 'express';
 import { gzip } from 'zlib';
 
 async function bootstrap() {
+  if (!process.env.JWT_SECRET) {
+    throw new Error('FATAL: JWT_SECRET environment variable is required.');
+  }
   ensureUploadDirs();
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
   // Allow larger base64 payloads for admin document assets (seal/signature uploads).
@@ -71,7 +74,10 @@ async function bootstrap() {
       ) {
         return callback(null, true);
       }
-      return callback(null, true); // Fallback permissive for smooth client connectivity
+      if (process.env.NODE_ENV === 'production') {
+        return callback(new Error(`Origin ${origin} not allowed by CORS`), false);
+      }
+      return callback(null, true); // Local dev fallback
     },
     credentials: true,
     methods: 'GET,HEAD,PUT,PATCH,POST,DELETE,OPTIONS',

@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Delete,
+  ForbiddenException,
   Get,
   Param,
   Post,
@@ -140,7 +141,17 @@ export class HrRulesController {
 
   @Post('overtime')
   @Permissions(Permission.HR_PAYROLL_MANAGE)
-  createOvertime(@Body() dto: CreateOvertimeDto, @Req() req: any) {
+  async createOvertime(@Body() dto: CreateOvertimeDto, @Req() req: any) {
+    const adminSetting = await this.prisma.appSetting.findUnique({
+      where: { key: 'admin.settings' },
+    });
+    const rawSettings = (adminSetting?.value as Record<string, any>) || {};
+    if (rawSettings.enableManualOvertimeEntry !== true) {
+      throw new ForbiddenException(
+        'Manual overtime entry is disabled in Admin Settings. Enable it there to add manual overtime.',
+      );
+    }
+
     return this.overtimeCalcService.createOvertimeRecord({
       ...dto,
       approvedBy: dto.autoApprove ? req.user?.email : undefined,

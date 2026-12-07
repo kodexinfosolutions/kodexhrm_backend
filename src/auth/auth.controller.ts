@@ -1,11 +1,18 @@
-import { Controller, Post, Body } from '@nestjs/common';
+import {
+  BadRequestException,
+  Body,
+  Controller,
+  Get,
+  Post,
+  Put,
+  Req,
+  UnauthorizedException,
+} from '@nestjs/common';
+import { JwtAuthGuard } from './jwt.guard';
 import { AuthService } from './auth.service';
 import { LoginDto } from './login.dto';
 import { RegisterDto } from './register.dto';
 import { Public } from './public.decorator';
-
-import { Get, Put, Req, UseGuards, UnauthorizedException } from '@nestjs/common';
-import { JwtAuthGuard } from './jwt.guard';
 import { RolePermissionsService } from './role-permissions.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { Role } from './role.enum';
@@ -84,12 +91,22 @@ export class AuthController {
       updateData.name = `${body.firstName || ''} ${body.lastName || ''}`.trim();
     }
 
-    // Only allow ADMIN to update email and password
+    // Only allow ADMIN to update email and password (requires currentPassword for password change)
     if (dbUser.role === Role.ADMIN) {
       if (body.email) {
         updateData.email = body.email;
       }
       if (body.password) {
+        if (!body.currentPassword) {
+          throw new BadRequestException('Current password is required to set a new password');
+        }
+        const validCurrent = await bcrypt.compare(body.currentPassword, dbUser.password);
+        if (!validCurrent) {
+          throw new UnauthorizedException('Current password is incorrect');
+        }
+        if (String(body.password).length < 8) {
+          throw new BadRequestException('New password must be at least 8 characters');
+        }
         updateData.password = await bcrypt.hash(body.password, 10);
       }
     }
@@ -102,5 +119,42 @@ export class AuthController {
     }
 
     return { success: true, message: 'Profile updated' };
+  }
+
+  @Put('change-password')
+  async changePassword(
+    @Req() req: any,
+    @Body() body: { currentPassword?: string; newPassword?: string },
+  ) {
+    const jwtPayload = req.user;
+    if (!jwtPayload) throw new UnauthorizedException('Not authenticated');
+
+    if (!body?.currentPassword || !body?.newPassword) {
+      throw new BadRequestException('Both currentPassword and newPassword are required');
+    }
+    if (String(body.newPassword).length < 8) {
+      throw new BadRequestException('New password must be at least 8 characters');
+    }
+    if (body.currentPassword === body.newPassword) {
+      throw new BadRequestException('New password must differ from current password');
+    }
+
+    const dbUser = await this.prisma.user.findUnique({
+      where: { id: jwtPayload.sub },
+    });
+    if (!dbUser) throw new UnauthorizedException('User not found');
+
+    const valid = await bcrypt.compare(body.currentPassword, dbUser.password);
+    if (!valid) {
+      throw new UnauthorizedException('Current password is incorrect');
+    }
+
+    const hashedPassword = await bcrypt.hash(body.newPassword, 10);
+    await this.prisma.user.update({
+      where: { id: dbUser.id },
+      data: { password: hashedPassword },
+    });
+
+    return { success: true, message: 'Password updated successfully' };
   }
 }

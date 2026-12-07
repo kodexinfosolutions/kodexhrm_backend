@@ -100,6 +100,30 @@ export class SalaryConfigService {
     if (!staff) throw new NotFoundException('Staff not found');
 
     const effectiveFromDate = new Date(dto.effectiveFrom);
+    const componentIds = Array.from(new Set(dto.items.map((i) => i.componentId)));
+    const components = await this.prisma.salaryComponent.findMany({
+      where: { id: { in: componentIds } },
+    });
+    const compMap = new Map(components.map((c) => [c.id, c]));
+
+    let basicAmount = 0;
+    const rowsToInsert = dto.items
+      .filter((item) => compMap.has(item.componentId))
+      .map((item) => {
+        const comp = compMap.get(item.componentId)!;
+        if (comp.code === 'BASIC') {
+          basicAmount = item.amount;
+        }
+        return {
+          staffId,
+          componentId: item.componentId,
+          calculationType: item.calculationType,
+          amount: item.amount,
+          percentage: item.percentage ?? 0,
+          effectiveFrom: effectiveFromDate,
+          isCurrent: true,
+        };
+      });
 
     return this.prisma.$transaction(async (tx) => {
       // 1. Mark previous current structures as false
@@ -111,32 +135,22 @@ export class SalaryConfigService {
         },
       });
 
-      // 2. Insert new structure items
-      const createdItems: any[] = [];
-      let basicAmount = 0;
+      // Remove any existing rows for the same (staffId, effectiveFrom) to allow same-day revisions without P2002
+      await tx.employeeSalaryStructure.deleteMany({
+        where: { staffId, effectiveFrom: effectiveFromDate },
+      });
 
-      for (const item of dto.items) {
-        const comp = await tx.salaryComponent.findUnique({ where: { id: item.componentId } });
-        if (!comp) continue;
-
-        if (comp.code === 'BASIC') {
-          basicAmount = item.amount;
-        }
-
-        const created = await tx.employeeSalaryStructure.create({
-          data: {
-            staffId,
-            componentId: item.componentId,
-            calculationType: item.calculationType,
-            amount: item.amount,
-            percentage: item.percentage ?? 0,
-            effectiveFrom: effectiveFromDate,
-            isCurrent: true,
-          },
-          include: { component: true },
+      // 2. Bulk insert new structure items
+      if (rowsToInsert.length > 0) {
+        await tx.employeeSalaryStructure.createMany({
+          data: rowsToInsert,
         });
-        createdItems.push(created);
       }
+
+      const createdItems = await tx.employeeSalaryStructure.findMany({
+        where: { staffId, isCurrent: true },
+        include: { component: true },
+      });
 
       // 3. Update staff gross salary and statutory records
       await tx.staff.update({
@@ -165,7 +179,7 @@ export class SalaryConfigService {
         effectiveFrom: dto.effectiveFrom,
         items: createdItems,
       };
-    });
+    }, { timeout: 20000, maxWait: 5000 });
   }
 
   /**

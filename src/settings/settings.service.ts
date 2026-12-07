@@ -67,6 +67,7 @@ const DEFAULT_SETTINGS = {
   enableMachineryAllocation: true,
   enableProductionIncentives: true,
   enableOvertimeTracking: true,
+  enableManualOvertimeEntry: false,
   enableFactoryActCompliance: true,
   enableMachineryMaintenanceLogs: true,
   documentAssets: DEFAULT_DOCUMENT_ASSETS,

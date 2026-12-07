@@ -305,7 +305,7 @@ export class StaffService {
         });
 
         return this.withPerDaySalary(refreshed);
-      });
+      }, { timeout: 20000, maxWait: 5000 });
     } catch (error) {
       this.handleStaffWriteError(error);
     }
@@ -480,7 +480,7 @@ export class StaffService {
         });
 
         return this.withPerDaySalary(refreshed);
-      });
+      }, { timeout: 20000, maxWait: 5000 });
     } catch (error) {
       this.handleStaffWriteError(error);
     }

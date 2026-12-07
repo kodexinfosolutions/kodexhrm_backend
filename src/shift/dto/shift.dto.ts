@@ -58,7 +58,63 @@ export class CreateShiftDto {
   isActive?: boolean;
 }
 
-export class UpdateShiftDto extends CreateShiftDto {}
+export class UpdateShiftDto {
+  @IsString()
+  @IsOptional()
+  name?: string;
+
+  @IsString()
+  @IsOptional()
+  code?: string;
+
+  @IsString()
+  @IsOptional()
+  startTime?: string;
+
+  @IsString()
+  @IsOptional()
+  endTime?: string;
+
+  @IsNumber()
+  @Min(0)
+  @IsOptional()
+  totalWorkingHours?: number;
+
+  @IsInt()
+  @Min(0)
+  @IsOptional()
+  breakDuration?: number;
+
+  @IsInt()
+  @Min(0)
+  @IsOptional()
+  gracePeriod?: number;
+
+  @IsBoolean()
+  @IsOptional()
+  overtimeEligible?: boolean;
+
+  @IsNumber()
+  @Min(0)
+  @IsOptional()
+  overtimeHours?: number;
+
+  @IsString()
+  @IsOptional()
+  weeklyOff?: string;
+
+  @IsBoolean()
+  @IsOptional()
+  isNightShift?: boolean;
+
+  @IsString()
+  @IsOptional()
+  departmentId?: string;
+
+  @IsBoolean()
+  @IsOptional()
+  isActive?: boolean;
+}
 
 export class AssignShiftDto {
   @IsString()

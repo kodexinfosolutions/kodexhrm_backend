@@ -82,6 +82,10 @@ export class SaveEmployeeStructureDto {
 
   @IsArray()
   items: ComponentAssignmentItemDto[];
+
+  @IsString()
+  @IsOptional()
+  remarks?: string;
 }
 
 export class PreviewCalculationDto {

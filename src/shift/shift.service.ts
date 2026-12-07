@@ -62,7 +62,7 @@ export class ShiftService {
       where: { id },
       data: {
         ...dto,
-        code: dto.code.trim().toUpperCase(),
+        ...(dto.code ? { code: dto.code.trim().toUpperCase() } : {}),
       },
     });
   }

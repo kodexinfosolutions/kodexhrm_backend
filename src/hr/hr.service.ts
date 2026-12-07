@@ -96,7 +96,7 @@ export class HrService {
   constructor(
     private prisma: PrismaService,
     private shiftService: ShiftService,
-  ) {}
+  ) { }
 
   async getStaffList() {
     return this.prisma.staff.findMany({
@@ -1213,15 +1213,15 @@ export class HrService {
         );
         earningsBreakdown['HRA'] = hra;
       }
-      if (da === 0 && !earningsBreakdown['DA']) {
+      if (da === 0 && earningsBreakdown['DA'] === undefined) {
         da = Math.round(basicSalary * 0.1);
         earningsBreakdown['DA'] = da;
       }
-      if (conveyanceAllowance === 0 && !earningsBreakdown['CONVEYANCE']) {
+      if (conveyanceAllowance === 0 && earningsBreakdown['CONVEYANCE'] === undefined) {
         conveyanceAllowance = 800;
         earningsBreakdown['CONVEYANCE'] = 800;
       }
-      if (foodAllowance === 0 && !earningsBreakdown['FOOD']) {
+      if (foodAllowance === 0 && earningsBreakdown['FOOD'] === undefined) {
         foodAllowance = 1000;
         earningsBreakdown['FOOD'] = 1000;
       }
@@ -1230,12 +1230,32 @@ export class HrService {
         earningsBreakdown['ATTN_BONUS'] = 500;
       }
 
-      const overtimeAmount = Math.round(overtimeHours * overtimeRate);
+      const approvedOvertimeRecords = await this.prisma.overtimeRecord.findMany({
+        where: {
+          staffId: staff.id,
+          month,
+          status: { in: ['APPROVED', 'PAID'] },
+        },
+      });
+      let overtimeAmount = Math.round(overtimeHours * overtimeRate);
+      if (approvedOvertimeRecords.length > 0 && overtimeAmount === 0) {
+        overtimeHours = Number(
+          approvedOvertimeRecords
+            .reduce((sum, r) => sum + Number(r.payableHours || 0), 0)
+            .toFixed(2),
+        );
+        overtimeAmount = Math.round(
+          approvedOvertimeRecords.reduce(
+            (sum, r) => sum + Number(r.amount || 0),
+            0,
+          ),
+        );
+      }
       if (overtimeAmount > 0) {
         earningsBreakdown['OVERTIME'] = overtimeAmount;
       }
 
-      // 4. Approved Bonuses from Bonus Module
+      // 4. Approved Bonuses & Extra Allowances from Bonus Module
       const approvedBonuses = await this.prisma.bonusRecord.findMany({
         where: {
           staffId: staff.id,
@@ -1243,10 +1263,22 @@ export class HrService {
           approvalStatus: 'APPROVED',
         },
       });
-      const approvedBonusTotal = approvedBonuses.reduce(
-        (sum, b) => sum + b.amount,
-        0,
-      );
+      const isExtraAllowanceRecord = (b: any) =>
+        typeof b?.description === 'string' &&
+        b.description.startsWith('[EXTRA_ALLOWANCE]');
+      const approvedBonusTotal = approvedBonuses
+        .filter((b) => !isExtraAllowanceRecord(b))
+        .reduce((sum, b) => sum + b.amount, 0);
+      const approvedExtraAllowanceTotal = approvedBonuses
+        .filter(isExtraAllowanceRecord)
+        .reduce((sum, b) => sum + b.amount, 0);
+
+      if (approvedExtraAllowanceTotal > 0) {
+        otherAllowances += approvedExtraAllowanceTotal;
+        earningsBreakdown['EXTRA_ALLOWANCE'] =
+          (earningsBreakdown['EXTRA_ALLOWANCE'] || 0) +
+          approvedExtraAllowanceTotal;
+      }
 
       const monthlyGrossFull =
         basicSalary +
@@ -1532,6 +1564,15 @@ export class HrService {
   ) {
     const month = payroll.month;
     const payslipNumberBase = `PS-${month}-${staff.employeeId}`;
+    const earningsMap =
+      payroll.earningsBreakdown && typeof payroll.earningsBreakdown === 'object'
+        ? (payroll.earningsBreakdown as Record<string, any>)
+        : {};
+    const extraAllowanceAmount = Number(earningsMap['EXTRA_ALLOWANCE'] || 0);
+    const baseOtherAllowances = Math.max(
+      0,
+      Number(payroll.otherAllowances || 0) - extraAllowanceAmount,
+    );
 
     const form25BSnapshot = {
       title: 'FORM 25B-CUM-PAYSLIP / ஊதிய இரசீது மற்றும் படிவம் 25B',
@@ -1580,7 +1621,7 @@ export class HrService {
             amount:
               payroll.foodAllowance +
               payroll.medicalAllowance +
-              payroll.otherAllowances,
+              baseOtherAllowances,
           },
           {
             label: 'Overtime Pay / கூடுதல் பணி ஊதியம்',
@@ -1588,8 +1629,12 @@ export class HrService {
             hours: payroll.overtimeHours,
           },
           {
-            label: 'Approved Bonus / அங்கீகரிக்கப்பட்ட போனஸ்',
+            label: 'Bonus / போனஸ்',
             amount: payroll.approvedBonus,
+          },
+          {
+            label: 'Extra Allowance / கூடுதல் படி',
+            amount: extraAllowanceAmount,
           },
         ],
         grossPay: payroll.grossSalary,
@@ -1685,7 +1730,7 @@ export class HrService {
         { label: 'Conveyance', amount: payroll.conveyanceAllowance },
         {
           label: 'Food & Others',
-          amount: payroll.foodAllowance + payroll.otherAllowances,
+          amount: payroll.foodAllowance + baseOtherAllowances,
         },
         { label: 'Attendance Bonus', amount: payroll.attendanceBonus },
         {
@@ -1693,7 +1738,8 @@ export class HrService {
           amount: payroll.overtimeAmount,
           hours: payroll.overtimeHours,
         },
-        { label: 'Bonus / Incentive', amount: payroll.approvedBonus },
+        { label: 'Bonus', amount: payroll.approvedBonus },
+        { label: 'Extra Allowance', amount: extraAllowanceAmount },
       ],
       grossPay: payroll.grossSalary,
       attendance: {
@@ -1772,6 +1818,89 @@ export class HrService {
   // ─── PAYSLIP MANAGEMENT METHODS ────────────────
   // ═══════════════════════════════════════════════
 
+  private async syncPayrollBonusAndAllowance(payroll: any, staffBonuses: any[]) {
+    if (!payroll || !staffBonuses || staffBonuses.length === 0) {
+      return { payroll, updated: false };
+    }
+
+    const isExtraAllowanceRecord = (b: any) =>
+      typeof b?.description === 'string' &&
+      b.description.startsWith('[EXTRA_ALLOWANCE]');
+
+    const approvedBonusTotal = staffBonuses
+      .filter((b) => !isExtraAllowanceRecord(b))
+      .reduce((sum, b) => sum + Number(b.amount || 0), 0);
+    const approvedExtraAllowanceTotal = staffBonuses
+      .filter(isExtraAllowanceRecord)
+      .reduce((sum, b) => sum + Number(b.amount || 0), 0);
+
+    const earningsMap: Record<string, any> =
+      typeof payroll.earningsBreakdown === 'string'
+        ? JSON.parse(payroll.earningsBreakdown)
+        : (payroll.earningsBreakdown as Record<string, any>) || {};
+    const prevExtra = Number(earningsMap['EXTRA_ALLOWANCE'] || 0);
+    const prevBonus = Number(payroll.approvedBonus || 0);
+
+    if (
+      approvedBonusTotal === prevBonus &&
+      approvedExtraAllowanceTotal === prevExtra
+    ) {
+      return { payroll, updated: false };
+    }
+
+    const baseOtherAllowances = Math.max(
+      0,
+      Number(payroll.otherAllowances || 0) - prevExtra,
+    );
+    const newOtherAllowances =
+      baseOtherAllowances + approvedExtraAllowanceTotal;
+    const newEarnings = {
+      ...earningsMap,
+      EXTRA_ALLOWANCE: approvedExtraAllowanceTotal,
+    };
+    const delta =
+      approvedBonusTotal +
+      approvedExtraAllowanceTotal -
+      (prevBonus + prevExtra);
+
+    const updatedPayroll = await this.prisma.payroll.update({
+      where: { id: payroll.id },
+      data: {
+        approvedBonus: approvedBonusTotal,
+        otherAllowances: newOtherAllowances,
+        earningsBreakdown: newEarnings,
+        ...(delta !== 0
+          ? {
+              grossSalary: Number(payroll.grossSalary || 0) + delta,
+              netSalary: Number(payroll.netSalary || 0) + delta,
+              netPayRounded: Math.round(
+                Number(payroll.netPayRounded ?? payroll.netSalary ?? 0) +
+                  delta,
+              ),
+              bankCreditAmount: Math.round(
+                Number(payroll.bankCreditAmount ?? payroll.netSalary ?? 0) +
+                  delta,
+              ),
+              ctc: Number(payroll.ctc || 0) + delta,
+            }
+          : {}),
+      },
+      include: {
+        staff: {
+          include: {
+            staffStatutory: true,
+            shiftAssignments: {
+              where: { isCurrent: true },
+              include: { shift: true },
+            },
+          },
+        },
+      },
+    });
+
+    return { payroll: updatedPayroll, updated: true };
+  }
+
   async getPayslips(query: {
     month?: string;
     staffId?: string;
@@ -1785,23 +1914,125 @@ export class HrService {
     if (query.department) {
       where.staff = { department: query.department };
     }
+
+    const payslipInclude = {
+      staff: {
+        select: {
+          id: true,
+          employeeId: true,
+          name: true,
+          department: true,
+          designation: true,
+          registrationNumber: true,
+          bankName: true,
+          bankAccountNo: true,
+        },
+      },
+      payroll: true,
+    };
+
+    const payslips = await this.prisma.payslip.findMany({
+      where,
+      include: payslipInclude,
+      orderBy: { generatedAt: 'desc' },
+    });
+
+    if (payslips.length === 0) return payslips;
+
+    const staffIds = Array.from(new Set(payslips.map((p) => p.staffId)));
+    const months = Array.from(new Set(payslips.map((p) => p.month)));
+    const approvedBonuses = await this.prisma.bonusRecord.findMany({
+      where: {
+        staffId: { in: staffIds },
+        bonusMonth: { in: months },
+        approvalStatus: 'APPROVED',
+      },
+    });
+
+    const bonusByKey = new Map<string, any[]>();
+    for (const b of approvedBonuses) {
+      const key = `${b.staffId}:${b.bonusMonth}`;
+      const list = bonusByKey.get(key) || [];
+      list.push(b);
+      bonusByKey.set(key, list);
+    }
+
+    const processedPayrolls = new Set<string>();
+    let anyUpdated = false;
+
+    for (const p of payslips) {
+      if (!p.payroll || processedPayrolls.has(p.payroll.id)) continue;
+      processedPayrolls.add(p.payroll.id);
+
+      const staffBonuses = bonusByKey.get(`${p.staffId}:${p.month}`) || [];
+      let activePayroll: any = p.payroll;
+      let needsSnapshotRegen = false;
+
+      if (staffBonuses.length > 0) {
+        const { payroll: syncedPayroll, updated } =
+          await this.syncPayrollBonusAndAllowance(p.payroll, staffBonuses);
+        if (updated) {
+          activePayroll = syncedPayroll;
+          needsSnapshotRegen = true;
+        }
+      }
+
+      if (!needsSnapshotRegen) {
+        const snap: any = p.snapshot || {};
+        const snapEarnings: any[] =
+          snap?.salaryDetails?.earnings || snap?.earnings || [];
+        const hasExtraRow = snapEarnings.some(
+          (e) =>
+            typeof e?.label === 'string' &&
+            e.label.toLowerCase().includes('extra allowance'),
+        );
+        const hasLegacyBonusLabel = snapEarnings.some(
+          (e) =>
+            typeof e?.label === 'string' &&
+            (e.label.includes('Approved Bonus') ||
+              e.label === 'Bonus / Incentive'),
+        );
+        if (!hasExtraRow || hasLegacyBonusLabel) {
+          needsSnapshotRegen = true;
+        }
+      }
+
+      if (needsSnapshotRegen) {
+        anyUpdated = true;
+        const staffFull =
+          activePayroll.staff ||
+          (await this.prisma.staff.findUnique({
+            where: { id: p.staffId },
+            include: {
+              staffStatutory: true,
+              shiftAssignments: {
+                where: { isCurrent: true },
+                include: { shift: true },
+              },
+            },
+          }));
+        if (!staffFull) continue;
+        const shift =
+          staffFull.shiftAssignments?.[0]?.shift ||
+          (await this.shiftService.getEmployeeExpectedShift(
+            staffFull.id,
+            new Date(),
+          ));
+        await this.generatePayslipSnapshots(
+          activePayroll.id,
+          staffFull,
+          activePayroll,
+          shift,
+          staffFull.staffStatutory,
+        );
+      }
+    }
+
+    if (!anyUpdated) return payslips;
+
     return this.prisma.payslip.findMany({
       where,
-      include: {
-        staff: {
-          select: {
-            id: true,
-            employeeId: true,
-            name: true,
-            department: true,
-            designation: true,
-            registrationNumber: true,
-            bankName: true,
-            bankAccountNo: true,
-          },
-        },
-        payroll: true,
-      },
+      include: payslipInclude,
       orderBy: { generatedAt: 'desc' },
     });
   }
@@ -1835,18 +2066,32 @@ export class HrService {
     });
     if (!payroll) throw new NotFoundException('Payroll record not found');
 
+    // Sync approved Bonus vs Extra Allowance from BonusRecord
+    const approvedBonuses = await this.prisma.bonusRecord.findMany({
+      where: {
+        staffId: payroll.staffId,
+        bonusMonth: payroll.month,
+        approvalStatus: 'APPROVED',
+      },
+    });
+    const { payroll: syncedPayroll } = await this.syncPayrollBonusAndAllowance(
+      payroll,
+      approvedBonuses,
+    );
+    const activePayroll = syncedPayroll || payroll;
+
     const shift =
-      payroll.staff.shiftAssignments?.[0]?.shift ||
+      activePayroll.staff.shiftAssignments?.[0]?.shift ||
       (await this.shiftService.getEmployeeExpectedShift(
-        payroll.staff.id,
+        activePayroll.staff.id,
         new Date(),
       ));
     await this.generatePayslipSnapshots(
-      payroll.id,
-      payroll.staff,
-      payroll,
+      activePayroll.id,
+      activePayroll.staff,
+      activePayroll,
       shift,
-      payroll.staff.staffStatutory,
+      activePayroll.staff.staffStatutory,
     );
 
     return this.prisma.payslip.findMany({
@@ -1873,8 +2118,8 @@ export class HrService {
       const newTotalDeductions = Math.max(
         0,
         payroll.totalDeductions -
-          payroll.lopDeduction -
-          payroll.permissionLopDeduction,
+        payroll.lopDeduction -
+        payroll.permissionLopDeduction,
       );
       updates.totalDeductions = newTotalDeductions;
       updates.netSalary = Math.round(payroll.grossSalary - newTotalDeductions);
@@ -1883,17 +2128,33 @@ export class HrService {
     if (dto.bonusIncentive !== undefined || dto.extraAllowance !== undefined) {
       const bonus = dto.bonusIncentive ?? payroll.approvedBonus;
       const extra = dto.extraAllowance ?? payroll.otherAllowances;
+      const bonusDelta = bonus - (payroll.approvedBonus || 0);
+      const extraDelta = extra - (payroll.otherAllowances || 0);
+      const newGross = (payroll.grossSalary || 0) + bonusDelta + extraDelta;
 
       updates.approvedBonus = bonus;
       updates.otherAllowances = extra;
+      updates.grossSalary = newGross;
+
+      if (dto.extraAllowance !== undefined) {
+        const earningsMap: Record<string, any> =
+          typeof payroll.earningsBreakdown === 'string'
+            ? JSON.parse(payroll.earningsBreakdown)
+            : ((payroll.earningsBreakdown as Record<string, any>) || {});
+        updates.earningsBreakdown = {
+          ...earningsMap,
+          EXTRA_ALLOWANCE: Math.max(
+            0,
+            Number(earningsMap['EXTRA_ALLOWANCE'] || 0) + extraDelta,
+          ),
+        };
+      }
 
       const currentDeductions =
         updates.totalDeductions !== undefined
           ? updates.totalDeductions
           : payroll.totalDeductions;
-      const net = Math.round(
-        payroll.grossSalary - currentDeductions + bonus + extra,
-      );
+      const net = Math.round(newGross - currentDeductions);
       updates.netSalary = net;
       updates.netPayRounded = net;
       updates.bankCreditAmount = net;
@@ -1926,6 +2187,7 @@ export class HrService {
       approvedBonuses,
       activeLoans,
       activeAdvances,
+      approvedOvertimeRecords,
     ] = await Promise.all([
       this.getStatutorySettings(),
       this.prisma.staff.findMany({
@@ -1977,6 +2239,13 @@ export class HrService {
           ...(effectiveStaffId ? { staffId: effectiveStaffId } : {}),
         },
       }),
+      this.prisma.overtimeRecord.findMany({
+        where: {
+          month,
+          status: { in: ['APPROVED', 'PAID'] },
+          ...(effectiveStaffId ? { staffId: effectiveStaffId } : {}),
+        },
+      }),
     ]);
 
     const existingMap = new Map(existingPayrolls.map((p) => [p.staffId, p]));
@@ -2013,6 +2282,13 @@ export class HrService {
       const list = advanceMap.get(adv.staffId) || [];
       list.push(adv);
       advanceMap.set(adv.staffId, list);
+    }
+
+    const overtimeRecordMap = new Map<string, typeof approvedOvertimeRecords>();
+    for (const ot of approvedOvertimeRecords) {
+      const list = overtimeRecordMap.get(ot.staffId) || [];
+      list.push(ot);
+      overtimeRecordMap.set(ot.staffId, list);
     }
 
     const totalSalaryDays = 30;
@@ -2155,15 +2431,15 @@ export class HrService {
         );
         earningsBreakdown['HRA'] = hra;
       }
-      if (da === 0 && !earningsBreakdown['DA']) {
+      if (da === 0 && earningsBreakdown['DA'] === undefined) {
         da = Math.round(basicSalary * 0.1);
         earningsBreakdown['DA'] = da;
       }
-      if (conveyanceAllowance === 0 && !earningsBreakdown['CONVEYANCE']) {
+      if (conveyanceAllowance === 0 && earningsBreakdown['CONVEYANCE'] === undefined) {
         conveyanceAllowance = 800;
         earningsBreakdown['CONVEYANCE'] = 800;
       }
-      if (foodAllowance === 0 && !earningsBreakdown['FOOD']) {
+      if (foodAllowance === 0 && earningsBreakdown['FOOD'] === undefined) {
         foodAllowance = 1000;
         earningsBreakdown['FOOD'] = 1000;
       }
@@ -2172,16 +2448,39 @@ export class HrService {
         earningsBreakdown['ATTN_BONUS'] = 500;
       }
 
-      const overtimeAmount = Math.round(overtimeHours * overtimeRate);
+      const staffOtRecords = overtimeRecordMap.get(staff.id) || [];
+      let overtimeAmount = Math.round(overtimeHours * overtimeRate);
+      if (staffOtRecords.length > 0 && overtimeAmount === 0) {
+        overtimeHours = Number(
+          staffOtRecords
+            .reduce((sum, r) => sum + Number(r.payableHours || 0), 0)
+            .toFixed(2),
+        );
+        overtimeAmount = Math.round(
+          staffOtRecords.reduce((sum, r) => sum + Number(r.amount || 0), 0),
+        );
+      }
       if (overtimeAmount > 0) {
         earningsBreakdown['OVERTIME'] = overtimeAmount;
       }
 
       const staffBonuses = bonusMap.get(staff.id) || [];
-      const approvedBonusTotal = staffBonuses.reduce(
-        (sum, b) => sum + b.amount,
-        0,
-      );
+      const isExtraAllowanceRecord = (b: any) =>
+        typeof b?.description === 'string' &&
+        b.description.startsWith('[EXTRA_ALLOWANCE]');
+      const approvedBonusTotal = staffBonuses
+        .filter((b) => !isExtraAllowanceRecord(b))
+        .reduce((sum, b) => sum + b.amount, 0);
+      const approvedExtraAllowanceTotal = staffBonuses
+        .filter(isExtraAllowanceRecord)
+        .reduce((sum, b) => sum + b.amount, 0);
+
+      if (approvedExtraAllowanceTotal > 0) {
+        otherAllowances += approvedExtraAllowanceTotal;
+        earningsBreakdown['EXTRA_ALLOWANCE'] =
+          (earningsBreakdown['EXTRA_ALLOWANCE'] || 0) +
+          approvedExtraAllowanceTotal;
+      }
 
       const monthlyGrossFull =
         basicSalary +
@@ -2296,7 +2595,8 @@ export class HrService {
         grossSalary + employerPfContribution + employerEsiContribution,
       );
       const bonusIncentive = approvedBonusTotal + attendanceBonus;
-      const extraAllowance = overtimeAmount + busFareAllowance;
+      const extraAllowance =
+        overtimeAmount + busFareAllowance + approvedExtraAllowanceTotal;
 
       return {
         id: existing?.id || `live-${staff.id}-${month}`,
@@ -2644,54 +2944,174 @@ export class HrService {
   // ═══════════════════════════════════════════════
 
   async getSalaryAbstract(month: string) {
-    const payrolls = await this.prisma.payroll.findMany({
-      where: { month },
-      include: {
-        staff: {
-          include: {
-            staffStatutory: {
-              select: {
-                pfNumber: true,
-                esiNumber: true,
-                pfEnabled: true,
-                esiEnabled: true,
+    const [departments, payrolls] = await Promise.all([
+      this.prisma.department.findMany({
+        orderBy: { name: 'asc' },
+      }),
+      this.prisma.payroll.findMany({
+        where: { month },
+        include: {
+          staff: {
+            include: {
+              staffStatutory: {
+                select: {
+                  pfNumber: true,
+                  esiNumber: true,
+                  pfEnabled: true,
+                  esiEnabled: true,
+                },
+              },
+              shiftAssignments: {
+                where: { isCurrent: true },
+                include: {
+                  shift: {
+                    select: { departmentId: true },
+                  },
+                },
               },
             },
           },
         },
-      },
-    });
+      }),
+    ]);
 
-    const categories = [
-      'TEACHING_REGULAR',
-      'TEACHING_TRAINEE',
-      'NON_TEACHING_REGULAR',
-      'NON_TEACHING_TRAINEE',
-    ];
-    const rows = categories.map((cat) => {
-      const catPayrolls = payrolls.filter(
-        (p) => (p.staff as any).category === cat,
-      );
+    if (payrolls.length === 0) {
       return {
-        category: cat,
-        staffCount: catPayrolls.length,
-        grossSalary: catPayrolls.reduce((s, p) => s + p.grossSalary, 0),
-        extraAllowance: catPayrolls.reduce((s, p) => s + p.otherAllowances, 0),
-        totalGross: catPayrolls.reduce((s, p) => s + p.grossSalary, 0),
-        basicSalary: catPayrolls.reduce((s, p) => s + p.basicSalary, 0),
-        pfDeduction: catPayrolls.reduce((s, p) => s + p.pfDeduction, 0),
-        esiDeduction: catPayrolls.reduce((s, p) => s + p.esiDeduction, 0),
-        advanceDeduction: catPayrolls.reduce(
-          (s, p) => s + p.advanceDeduction,
+        month,
+        rows: [],
+        grandTotal: {
+          department: 'TOTAL',
+          staffCount: 0,
+          grossSalary: 0,
+          extraAllowance: 0,
+          totalGross: 0,
+          basicSalary: 0,
+          pfDeduction: 0,
+          esiDeduction: 0,
+          fixedAdvance: 0,
+          salaryAdvance: 0,
+          otherAdvance: 0,
+          advanceDeduction: 0,
+          totalDeductions: 0,
+          netSalary: 0,
+        },
+      };
+    }
+
+    const getExtraAmount = (p: any) => {
+      const eb =
+        typeof p.earningsBreakdown === 'string'
+          ? (() => {
+              try {
+                return JSON.parse(p.earningsBreakdown);
+              } catch {
+                return {};
+              }
+            })()
+          : (p.earningsBreakdown as Record<string, any>) || {};
+      return (
+        Number(eb['EXTRA_ALLOWANCE'] || 0) +
+        Number(p.overtimeAmount || 0) +
+        Number(p.busFareAllowance || 0)
+      );
+    };
+
+    // Canonical department name lookup (by id and case-insensitive name) from actual Department records
+    const deptByIdMap = new Map<string, string>();
+    const canonicalDeptMap = new Map<string, string>();
+    for (const d of departments) {
+      const name = d.name.trim();
+      deptByIdMap.set(d.id, name);
+      canonicalDeptMap.set(name.toLowerCase(), name);
+    }
+
+    const resolveStaffDepartment = (staff: any): string => {
+      const rawDept =
+        typeof staff?.department === 'string' ? staff.department.trim() : '';
+      if (rawDept) {
+        return canonicalDeptMap.get(rawDept.toLowerCase()) || rawDept;
+      }
+      const shiftDeptId = staff?.shiftAssignments?.[0]?.shift?.departmentId;
+      if (shiftDeptId && deptByIdMap.has(shiftDeptId)) {
+        return deptByIdMap.get(shiftDeptId)!;
+      }
+      return 'Unassigned';
+    };
+
+    // Group payrolls by actual department name
+    const payrollsByDept = new Map<string, typeof payrolls>();
+    for (const p of payrolls) {
+      const deptName = resolveStaffDepartment(p.staff);
+      const list = payrollsByDept.get(deptName) || [];
+      list.push(p);
+      payrollsByDept.set(deptName, list);
+    }
+
+    // Build ordered list: all active DB departments, plus any extra/unassigned department present in payrolls
+    const deptNames: string[] = [];
+    const seenDepts = new Set<string>();
+    for (const d of departments) {
+      const name = d.name.trim();
+      if (!seenDepts.has(name)) {
+        seenDepts.add(name);
+        deptNames.push(name);
+      }
+    }
+    for (const deptName of payrollsByDept.keys()) {
+      if (!seenDepts.has(deptName)) {
+        seenDepts.add(deptName);
+        deptNames.push(deptName);
+      }
+    }
+
+    const rows = deptNames.map((deptName) => {
+      const deptPayrolls = payrollsByDept.get(deptName) || [];
+      const extraAllowance = deptPayrolls.reduce(
+        (s, p) => s + getExtraAmount(p),
+        0,
+      );
+      const totalGross = deptPayrolls.reduce((s, p) => s + p.grossSalary, 0);
+      const grossSalary = Math.max(0, totalGross - extraAllowance);
+      const fixedAdvance = deptPayrolls.reduce(
+        (s, p) => s + (p.loanEMIDeduction || 0),
+        0,
+      );
+      const salaryAdvance = deptPayrolls.reduce(
+        (s, p) => s + (p.advanceDeduction || 0),
+        0,
+      );
+      const otherAdvance = deptPayrolls.reduce(
+        (s, p) =>
+          s +
+          (p.otherDeductions || 0) +
+          (p.transportDeduction || 0) +
+          (p.lunchDeduction || 0),
+        0,
+      );
+
+      return {
+        department: deptName,
+        staffCount: deptPayrolls.length,
+        grossSalary,
+        extraAllowance,
+        totalGross,
+        basicSalary: deptPayrolls.reduce((s, p) => s + p.basicSalary, 0),
+        pfDeduction: deptPayrolls.reduce((s, p) => s + p.pfDeduction, 0),
+        esiDeduction: deptPayrolls.reduce((s, p) => s + p.esiDeduction, 0),
+        fixedAdvance,
+        salaryAdvance,
+        otherAdvance,
+        advanceDeduction: salaryAdvance,
+        totalDeductions: deptPayrolls.reduce((s, p) => s + p.totalDeductions, 0),
+        netSalary: deptPayrolls.reduce(
+          (s, p) => s + (p.netPayRounded || p.netSalary),
           0,
         ),
-        totalDeductions: catPayrolls.reduce((s, p) => s + p.totalDeductions, 0),
-        netSalary: catPayrolls.reduce((s, p) => s + p.netSalary, 0),
       };
     });
 
     const grandTotal = {
-      category: 'TOTAL',
+      department: 'TOTAL',
       staffCount: rows.reduce((s, r) => s + r.staffCount, 0),
       grossSalary: rows.reduce((s, r) => s + r.grossSalary, 0),
       extraAllowance: rows.reduce((s, r) => s + r.extraAllowance, 0),
@@ -2699,6 +3119,9 @@ export class HrService {
       basicSalary: rows.reduce((s, r) => s + r.basicSalary, 0),
       pfDeduction: rows.reduce((s, r) => s + r.pfDeduction, 0),
       esiDeduction: rows.reduce((s, r) => s + r.esiDeduction, 0),
+      fixedAdvance: rows.reduce((s, r) => s + r.fixedAdvance, 0),
+      salaryAdvance: rows.reduce((s, r) => s + r.salaryAdvance, 0),
+      otherAdvance: rows.reduce((s, r) => s + r.otherAdvance, 0),
       advanceDeduction: rows.reduce((s, r) => s + r.advanceDeduction, 0),
       totalDeductions: rows.reduce((s, r) => s + r.totalDeductions, 0),
       netSalary: rows.reduce((s, r) => s + r.netSalary, 0),
@@ -2748,13 +3171,27 @@ export class HrService {
 
     if (fixedEarnings.length > 0 && fromSalary > 0) {
       const ratio = toSalary / fromSalary;
-      for (const item of fixedEarnings) {
-        const newAmount = Math.round((item.amount || 0) * ratio);
-        await tx.employeeSalaryStructure.update({
-          where: { id: item.id },
-          data: { amount: newAmount },
-        });
+      const updatedAmounts = fixedEarnings.map((item: any) => ({
+        id: item.id,
+        code: item.component?.code,
+        amount: Math.round((item.amount || 0) * ratio),
+      }));
+      const newSum = updatedAmounts.reduce((s: number, u: any) => s + u.amount, 0);
+      const diff = Math.round(toSalary - newSum);
+      if (diff !== 0) {
+        const bal = updatedAmounts.find((u: any) => u.code === 'OTHER_ALLOWANCE');
+        if (bal && bal.amount + diff >= 0) {
+          bal.amount += diff;
+        }
       }
+      await Promise.all(
+        updatedAmounts.map((u: any) =>
+          tx.employeeSalaryStructure.update({
+            where: { id: u.id },
+            data: { amount: u.amount },
+          }),
+        ),
+      );
     }
   }
 
@@ -2786,7 +3223,7 @@ export class HrService {
           staff: { select: { id: true, name: true, employeeId: true, department: true } },
         },
       });
-    });
+    }, { timeout: 20000, maxWait: 5000 });
   }
 
   async approveIncrement(id: string, dto: any, adminEmail?: string) {
@@ -2816,7 +3253,7 @@ export class HrService {
           staff: { select: { id: true, name: true, employeeId: true, department: true } },
         },
       });
-    });
+    }, { timeout: 20000, maxWait: 5000 });
   }
 
   async rejectIncrement(id: string, dto: any, adminEmail?: string) {

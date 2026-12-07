@@ -77,19 +77,25 @@ export class BonusService {
         calculatedAmount = Math.round((gross * (dto.percentage || 0)) / 100);
       }
 
-      // Check for duplicate bonus of same type in same month
-      const duplicate = await this.prisma.bonusRecord.findFirst({
-        where: {
-          staffId,
-          bonusMonth: dto.bonusMonth,
-          bonusType: dto.bonusType,
-          approvalStatus: { not: BonusApprovalStatus.REJECTED },
-        },
-      });
+      const isExtraAllowance =
+        typeof dto.description === 'string' &&
+        dto.description.startsWith('[EXTRA_ALLOWANCE]');
 
-      if (duplicate) {
-        // Skip duplicate or update
-        continue;
+      // Check for duplicate bonus of same type in same month (allow multiple extra allowances)
+      if (!isExtraAllowance) {
+        const duplicate = await this.prisma.bonusRecord.findFirst({
+          where: {
+            staffId,
+            bonusMonth: dto.bonusMonth,
+            bonusType: dto.bonusType,
+            approvalStatus: { not: BonusApprovalStatus.REJECTED },
+          },
+        });
+
+        if (duplicate) {
+          // Skip duplicate or update
+          continue;
+        }
       }
 
       const record = await this.prisma.bonusRecord.create({
@@ -229,6 +235,12 @@ export class BonusService {
       },
     });
 
+    const isExtra = (r: any) =>
+      typeof r.description === 'string' && r.description.startsWith('[EXTRA_ALLOWANCE]');
+    const cleanRemark = (desc?: string | null) =>
+      (typeof desc === 'string' ? desc.replace(/^\[EXTRA_ALLOWANCE\]\s*/, '').trim() : '') ||
+      'Extra Allowance';
+
     // 1. Summary Totals
     const totalBonusCreated = allRecords.reduce((sum, r) => sum + r.amount, 0);
     const approvedRecords = allRecords.filter((r) => r.approvalStatus === BonusApprovalStatus.APPROVED);
@@ -237,7 +249,7 @@ export class BonusService {
     const totalPaidAmount = paidRecords.reduce((sum, r) => sum + r.amount, 0);
     const pendingAmount = totalApprovedAmount - totalPaidAmount;
 
-    // 2. Department-wise aggregation
+    // 2. Department-wise aggregation (All Bonus & Allowance)
     const deptMap: Record<string, { totalAmount: number; count: number; paidAmount: number }> = {};
     for (const r of allRecords) {
       const dept = r.staff?.department || 'Unassigned';
@@ -253,14 +265,53 @@ export class BonusService {
       ...data,
     }));
 
-    // 3. Bonus Type Breakdown
-    const typeMap: Record<string, number> = {};
+    // 3. Bonus Type Breakdown (separating Extra Allowance from Other Bonus)
+    const typeMap: Record<string, { amount: number; count: number }> = {};
     for (const r of allRecords) {
-      typeMap[r.bonusType] = (typeMap[r.bonusType] || 0) + r.amount;
+      const key = isExtra(r) ? 'EXTRA_ALLOWANCE' : r.bonusType;
+      if (!typeMap[key]) typeMap[key] = { amount: 0, count: 0 };
+      typeMap[key].amount += r.amount;
+      typeMap[key].count += 1;
     }
-    const typeBreakdown = Object.entries(typeMap).map(([bonusType, amount]) => ({
+    const typeBreakdown = Object.entries(typeMap).map(([bonusType, data]) => ({
       bonusType,
-      amount,
+      amount: data.amount,
+      count: data.count,
+    }));
+
+    // 3b. Extra Allowance Summary, Department Summary & Breakdown
+    const allowanceRecords = allRecords.filter(isExtra);
+    const allowanceApproved = allowanceRecords.filter((r) => r.approvalStatus === BonusApprovalStatus.APPROVED);
+    const allowancePaid = allowanceRecords.filter((r) => r.paymentStatus === PaymentStatus.PAID);
+    const totalAllowanceCreated = allowanceRecords.reduce((sum, r) => sum + r.amount, 0);
+    const totalAllowanceApproved = allowanceApproved.reduce((sum, r) => sum + r.amount, 0);
+    const totalAllowancePaid = allowancePaid.reduce((sum, r) => sum + r.amount, 0);
+
+    const allowanceDeptMap: Record<string, { totalAmount: number; count: number; paidAmount: number }> = {};
+    const allowanceTypeMap: Record<string, { amount: number; count: number }> = {};
+    for (const r of allowanceRecords) {
+      const dept = r.staff?.department || 'Unassigned';
+      if (!allowanceDeptMap[dept]) allowanceDeptMap[dept] = { totalAmount: 0, count: 0, paidAmount: 0 };
+      allowanceDeptMap[dept].totalAmount += r.amount;
+      allowanceDeptMap[dept].count += 1;
+      if (r.paymentStatus === PaymentStatus.PAID) {
+        allowanceDeptMap[dept].paidAmount += r.amount;
+      }
+
+      const label = cleanRemark(r.description);
+      if (!allowanceTypeMap[label]) allowanceTypeMap[label] = { amount: 0, count: 0 };
+      allowanceTypeMap[label].amount += r.amount;
+      allowanceTypeMap[label].count += 1;
+    }
+
+    const allowanceDepartmentWise = Object.entries(allowanceDeptMap).map(([department, data]) => ({
+      department,
+      ...data,
+    }));
+    const allowanceBreakdown = Object.entries(allowanceTypeMap).map(([label, data]) => ({
+      label,
+      amount: data.amount,
+      count: data.count,
     }));
 
     // 4. Employee-wise report
@@ -269,7 +320,7 @@ export class BonusService {
       employeeId: r.staff?.employeeId,
       name: r.staff?.name,
       department: r.staff?.department,
-      bonusType: r.bonusType,
+      bonusType: isExtra(r) ? 'EXTRA_ALLOWANCE' : r.bonusType,
       amount: r.amount,
       bonusMonth: r.bonusMonth,
       approvalStatus: r.approvalStatus,
@@ -288,8 +339,19 @@ export class BonusService {
         approvedCount: approvedRecords.length,
         paidCount: paidRecords.length,
       },
+      allowanceSummary: {
+        totalAllowanceCreated,
+        totalApprovedAmount: totalAllowanceApproved,
+        totalPaidAmount: totalAllowancePaid,
+        pendingAmount: totalAllowanceApproved - totalAllowancePaid,
+        totalCount: allowanceRecords.length,
+        approvedCount: allowanceApproved.length,
+        paidCount: allowancePaid.length,
+      },
       departmentWise,
       typeBreakdown,
+      allowanceDepartmentWise,
+      allowanceBreakdown,
       employeeWise,
     };
   }
