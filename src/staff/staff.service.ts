@@ -213,12 +213,21 @@ export class StaffService {
           }
         }
 
-        // Shift Assignment
-        if (data.shiftId) {
+        // Shift Assignment (supports multiple shifts)
+        const targetShiftIds = Array.from(
+          new Set(
+            data.shiftIds && data.shiftIds.length > 0
+              ? data.shiftIds
+              : data.shiftId
+              ? [data.shiftId]
+              : [],
+          ),
+        );
+        for (const sId of targetShiftIds) {
           await tx.employeeShiftAssignment.create({
             data: {
               staffId: staff.id,
-              shiftId: data.shiftId,
+              shiftId: sId,
               effectiveFrom: data.joiningDate ? new Date(data.joiningDate) : new Date(),
               isCurrent: true,
             },
@@ -425,18 +434,44 @@ export class StaffService {
           }
         }
 
-        // Update Shift if provided
-        if (data.shiftId) {
-          const currentShift = existing.shiftAssignments?.[0]?.shift?.id;
-          if (currentShift !== data.shiftId) {
+        // Update Shift(s) if provided (supports multiple shifts)
+        const targetShiftIds =
+          data.shiftIds !== undefined
+            ? Array.from(new Set(data.shiftIds.filter(Boolean)))
+            : data.shiftId
+            ? [data.shiftId]
+            : undefined;
+
+        if (targetShiftIds !== undefined) {
+          const existingAssignments = await tx.employeeShiftAssignment.findMany({
+            where: { staffId: id, isCurrent: true },
+          });
+          const existingShiftIds = existingAssignments.map((a) => a.shiftId);
+
+          // Deactivate shifts removed from selection
+          const removedShiftIds = existingShiftIds.filter(
+            (sId) => !targetShiftIds.includes(sId),
+          );
+          if (removedShiftIds.length > 0) {
             await tx.employeeShiftAssignment.updateMany({
-              where: { staffId: id, isCurrent: true },
+              where: {
+                staffId: id,
+                isCurrent: true,
+                shiftId: { in: removedShiftIds },
+              },
               data: { isCurrent: false, effectiveTo: new Date() },
             });
+          }
+
+          // Add newly assigned shifts
+          const addedShiftIds = targetShiftIds.filter(
+            (sId) => !existingShiftIds.includes(sId),
+          );
+          for (const sId of addedShiftIds) {
             await tx.employeeShiftAssignment.create({
               data: {
                 staffId: id,
-                shiftId: data.shiftId,
+                shiftId: sId,
                 effectiveFrom: new Date(),
                 isCurrent: true,
               },

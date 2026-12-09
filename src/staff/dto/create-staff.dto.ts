@@ -32,8 +32,9 @@ export class CreateStaffDto {
   @IsOptional() @IsEnum(Role) role?: Role;
   @IsOptional() @IsNumber() perDaySalary?: number;
 
-  // SHIFT ASSIGNMENT
+  // SHIFT ASSIGNMENT (Single or Multiple)
   @IsOptional() @IsString() shiftId?: string;
+  @IsOptional() @IsArray() @IsString({ each: true }) shiftIds?: string[];
 
   // QUALIFICATIONS & EXPERIENCE
   @IsOptional() @IsString() educationalQualification?: string;

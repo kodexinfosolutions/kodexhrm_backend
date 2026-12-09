@@ -6,15 +6,52 @@ import { CreateShiftDto, UpdateShiftDto, AssignShiftDto, BulkAssignShiftDto } fr
 export class ShiftService {
   constructor(private readonly prisma: PrismaService) {}
 
-  async findAll() {
-    return this.prisma.shift.findMany({
-      orderBy: { createdAt: 'asc' },
-      include: {
-        _count: {
-          select: { assignments: { where: { isCurrent: true } } },
-        },
-      },
+  private async getGlobalGracePeriodMinutes(): Promise<number> {
+    const setting = await this.prisma.hrSetting.findFirst({
+      where: { key: 'DEFAULT' },
+      select: { gracePeriodMinutes: true },
     });
+    return setting?.gracePeriodMinutes ?? 60;
+  }
+
+  async findAll() {
+    const [shifts, globalGraceMinutes] = await Promise.all([
+      this.prisma.shift.findMany({
+        orderBy: { createdAt: 'asc' },
+        include: {
+          _count: {
+            select: { assignments: { where: { isCurrent: true } } },
+          },
+          assignments: {
+            where: { isCurrent: true },
+            include: {
+              staff: {
+                select: {
+                  id: true,
+                  name: true,
+                  employeeId: true,
+                  department: true,
+                  designation: true,
+                  salary: true,
+                  staffStatutory: {
+                    select: {
+                      grossSalary: true,
+                      basicSalary: true,
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      }),
+      this.getGlobalGracePeriodMinutes(),
+    ]);
+
+    return shifts.map((s) => ({
+      ...s,
+      gracePeriod: globalGraceMinutes,
+    }));
   }
 
   async findOne(id: string) {
@@ -25,7 +62,20 @@ export class ShiftService {
           where: { isCurrent: true },
           include: {
             staff: {
-              select: { id: true, name: true, employeeId: true, department: true, designation: true },
+              select: {
+                id: true,
+                name: true,
+                employeeId: true,
+                department: true,
+                designation: true,
+                salary: true,
+                staffStatutory: {
+                  select: {
+                    grossSalary: true,
+                    basicSalary: true,
+                  },
+                },
+              },
             },
           },
         },
@@ -41,27 +91,32 @@ export class ShiftService {
     });
     if (existing) throw new ConflictException(`Shift with code ${dto.code} already exists`);
 
+    const globalGraceMinutes = await this.getGlobalGracePeriodMinutes();
+
     return this.prisma.shift.create({
       data: {
         ...dto,
         code: dto.code.trim().toUpperCase(),
         totalWorkingHours: dto.totalWorkingHours ?? 8,
         breakDuration: dto.breakDuration ?? 60,
-        gracePeriod: dto.gracePeriod ?? 60,
+        gracePeriod: globalGraceMinutes,
         overtimeEligible: dto.overtimeEligible ?? true,
-        overtimeHours: dto.overtimeHours ?? 0,
+        overtimeHours: 0,
         weeklyOff: dto.weeklyOff ?? 'SUNDAY',
-        isNightShift: dto.isNightShift ?? false,
+        isNightShift: false,
       },
     });
   }
 
   async update(id: string, dto: UpdateShiftDto) {
     await this.findOne(id);
+    const globalGraceMinutes = await this.getGlobalGracePeriodMinutes();
     return this.prisma.shift.update({
       where: { id },
       data: {
         ...dto,
+        gracePeriod: globalGraceMinutes,
+        isNightShift: false,
         ...(dto.code ? { code: dto.code.trim().toUpperCase() } : {}),
       },
     });
@@ -162,6 +217,23 @@ export class ShiftService {
 
   async getEmployeeExpectedShift(staffId: string, date: Date) {
     const targetDate = new Date(date);
+
+    // On Sundays, prefer an active Sunday Shift if configured
+    if (targetDate.getDay() === 0) {
+      const sundayShift = await this.prisma.shift.findFirst({
+        where: {
+          isActive: true,
+          OR: [
+            { code: 'SUN' },
+            { code: { startsWith: 'SUN' } },
+            { name: { contains: 'Sunday', mode: 'insensitive' } },
+          ],
+        },
+        orderBy: { createdAt: 'asc' },
+      });
+      if (sundayShift) return sundayShift;
+    }
+
     // Find active assignment for this specific date or current
     const assignment = await this.prisma.employeeShiftAssignment.findFirst({
       where: {
@@ -209,7 +281,8 @@ export class ShiftService {
   }
 
   /**
-   * Evaluates checkIn and checkOut against assigned shift
+   * Evaluates checkIn and checkOut against assigned shift.
+   * Grace period is sourced globally from HR Policy (globalGraceMinutes).
    */
   evaluateShiftAttendance(
     shift: {
@@ -217,10 +290,11 @@ export class ShiftService {
       endTime: string;
       breakDuration: number;
       gracePeriod: number;
-      isNightShift: boolean;
+      isNightShift?: boolean;
     },
     checkIn?: string,
     checkOut?: string,
+    globalGraceMinutes?: number,
   ) {
     if (!checkIn) {
       return {
@@ -248,7 +322,8 @@ export class ShiftService {
     const expectedShiftHours = expectedShiftDurationMin / 60;
 
     const checkInMin = parseTimeToMinutes(checkIn);
-    const graceLimitMin = shiftStartMin + (shift.gracePeriod || 0);
+    const effectiveGraceMinutes = globalGraceMinutes ?? shift.gracePeriod ?? 60;
+    const graceLimitMin = shiftStartMin + effectiveGraceMinutes;
 
     let isLate = false;
     let lateMinutes = 0;
