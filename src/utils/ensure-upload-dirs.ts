@@ -15,8 +15,12 @@ export function ensureUploadDirs() {
     process.env.STUDENT_DOCS_PATH || join(process.cwd(), 'uploads/student_documents'),
   ];
   for (const dir of dirs) {
-    if (!existsSync(dir)) {
-      mkdirSync(dir, { recursive: true });
+    try {
+      if (!existsSync(dir)) {
+        mkdirSync(dir, { recursive: true });
+      }
+    } catch (err) {
+      console.warn(`⚠️ Could not create upload directory "${dir}": ${(err as Error).message}`);
     }
   }
 }
