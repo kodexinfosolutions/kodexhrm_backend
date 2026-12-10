@@ -70,7 +70,8 @@ async function bootstrap() {
       if (
         allowedOrigins.includes(origin) ||
         allowedOrigins.includes('*') ||
-        /\.pages\.dev$/.test(origin) // Allow Cloudflare Pages preview/production domains
+        /\.pages\.dev$/.test(origin) || // Allow Cloudflare Pages preview/production domains
+        /\.vercel\.app$/.test(origin) // Allow Vercel preview/production domains
       ) {
         return callback(null, true);
       }
