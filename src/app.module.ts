@@ -15,6 +15,8 @@ import { GoogleDriveModule } from './integrations/google-drive/google-drive.modu
 import { ExpenseModule } from './expense/expense.module';
 import { JwtAuthGuard } from './auth/jwt.guard';
 import { PermissionsGuard } from './auth/permissions.guard';
+import { AppController } from './app.controller';
+import { AppService } from './app.service';
 
 @Module({
   imports: [
@@ -30,7 +32,9 @@ import { PermissionsGuard } from './auth/permissions.guard';
     GoogleDriveModule,
     ExpenseModule,
   ],
+  controllers: [AppController],
   providers: [
+    AppService,
     PrismaService,
     UserService,
     { provide: APP_GUARD, useClass: JwtAuthGuard },
