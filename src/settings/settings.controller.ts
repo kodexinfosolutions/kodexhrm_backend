@@ -1,4 +1,5 @@
 import { Body, Controller, Get, Param, Put, Req } from '@nestjs/common';
+import { Public } from '../auth/public.decorator';
 import { Permissions } from '../auth/permissions.decorator';
 import { Permission } from '../auth/permission.enum';
 import { SettingsService } from './settings.service';
@@ -9,6 +10,25 @@ import { UpdateUserPermissionsDto } from './update-user-permissions.dto';
 @Controller('settings')
 export class SettingsController {
   constructor(private readonly settingsService: SettingsService) {}
+
+  @Public()
+  @Get('public-branding')
+  async getPublicBranding() {
+    const settings: any = await this.settingsService.getAdminSettings();
+    const logo =
+      settings?.documentAssets?.companyLogo ||
+      settings?.documentAssets?.schoolLogo ||
+      settings?.companyLogo ||
+      settings?.schoolLogo ||
+      null;
+    const name = settings?.companyName || settings?.schoolName || null;
+    return {
+      companyName: name,
+      schoolName: settings?.schoolName || null,
+      companyLogo: logo,
+      schoolLogo: logo,
+    };
+  }
 
   @Get('admin')
   @Permissions(Permission.SETTINGS_READ)
