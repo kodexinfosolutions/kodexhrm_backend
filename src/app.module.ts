@@ -12,8 +12,11 @@ import { BonusModule } from './bonus/bonus.module';
 import { HrModule } from './hr/hr.module';
 import { SettingsModule } from './settings/settings.module';
 import { GoogleDriveModule } from './integrations/google-drive/google-drive.module';
+import { ExpenseModule } from './expense/expense.module';
 import { JwtAuthGuard } from './auth/jwt.guard';
 import { PermissionsGuard } from './auth/permissions.guard';
+import { AppController } from './app.controller';
+import { AppService } from './app.service';
 
 @Module({
   imports: [
@@ -27,8 +30,11 @@ import { PermissionsGuard } from './auth/permissions.guard';
     HrModule,
     SettingsModule,
     GoogleDriveModule,
+    ExpenseModule,
   ],
+  controllers: [AppController],
   providers: [
+    AppService,
     PrismaService,
     UserService,
     { provide: APP_GUARD, useClass: JwtAuthGuard },

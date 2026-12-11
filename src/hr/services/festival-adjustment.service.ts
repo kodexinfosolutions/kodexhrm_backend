@@ -37,26 +37,63 @@ export class FestivalAdjustmentService {
     const festivalDayRequiredHours = Number((normalHours - earlyDepartureHours).toFixed(2));
     const nextDayRequiredHours = Number((normalHours + earlyDepartureHours).toFixed(2));
 
-    let targetStaffIds: string[] = [];
+    let candidateStaffIds: string[] = [];
     if (dto.appliesToAll) {
       const allStaff = await this.prisma.staff.findMany({
         where: { isActive: true },
         select: { id: true },
       });
-      targetStaffIds = allStaff.map((s) => s.id);
+      candidateStaffIds = allStaff.map((s) => s.id);
     } else if (dto.department) {
       const deptStaff = await this.prisma.staff.findMany({
         where: { isActive: true, department: dto.department },
         select: { id: true },
       });
-      targetStaffIds = deptStaff.map((s) => s.id);
+      candidateStaffIds = deptStaff.map((s) => s.id);
     } else if (dto.staffIds && dto.staffIds.length > 0) {
-      targetStaffIds = Array.from(new Set(dto.staffIds));
+      candidateStaffIds = Array.from(new Set(dto.staffIds));
     } else {
       throw new BadRequestException(
         'Select affected employees, a department, or enable appliesToAll',
       );
     }
+
+    // Filter using ESSL attendance / punch data on Festival Day:
+    // Only employees who actually worked on the Festival Day get the 7h Festival Day
+    // and 9h Next Working Day carry-forward. Employees absent on Festival Day remain on normal regular pay/hours.
+    const festivalStart = new Date(festivalDate);
+    festivalStart.setHours(0, 0, 0, 0);
+    const festivalEnd = new Date(festivalStart);
+    festivalEnd.setDate(festivalEnd.getDate() + 1);
+
+    const [festivalAttendances, festivalPunches] = await Promise.all([
+      this.prisma.attendance.findMany({
+        where: {
+          staffId: { in: candidateStaffIds },
+          date: { gte: festivalStart, lt: festivalEnd },
+          status: { in: ['PRESENT', 'LATE', 'HALF_DAY'] },
+        },
+        select: { staffId: true },
+      }),
+      this.prisma.eSSLPunchLog.findMany({
+        where: {
+          staffId: { in: candidateStaffIds },
+          punchTime: { gte: festivalStart, lt: festivalEnd },
+        },
+        select: { staffId: true },
+      }),
+    ]);
+
+    const workedOnFestivalSet = new Set<string>([
+      ...festivalAttendances.map((a) => a.staffId),
+      ...festivalPunches.map((p) => p.staffId).filter((id): id is string => Boolean(id)),
+    ]);
+
+    // If ESSL/attendance data exists for the festival day, include only employees who worked on Festival Day.
+    const targetStaffIds =
+      workedOnFestivalSet.size > 0
+        ? candidateStaffIds.filter((id) => workedOnFestivalSet.has(id))
+        : candidateStaffIds;
 
     const adjustment = await this.prisma.$transaction(async (tx) => {
       const created = await tx.festivalAdjustment.create({
@@ -111,9 +148,39 @@ export class FestivalAdjustmentService {
     }
 
     const month = adjustment.festivalDate.toISOString().slice(0, 7);
+    const festivalStart = new Date(adjustment.festivalDate);
+    festivalStart.setHours(0, 0, 0, 0);
+    const festivalEnd = new Date(festivalStart);
+    festivalEnd.setDate(festivalEnd.getDate() + 1);
+
+    const [festivalAttendances, festivalPunches] = await Promise.all([
+      this.prisma.attendance.findMany({
+        where: {
+          date: { gte: festivalStart, lt: festivalEnd },
+          status: { in: ['PRESENT', 'LATE', 'HALF_DAY'] },
+        },
+        select: { staffId: true },
+      }),
+      this.prisma.eSSLPunchLog.findMany({
+        where: {
+          punchTime: { gte: festivalStart, lt: festivalEnd },
+        },
+        select: { staffId: true },
+      }),
+    ]);
+
+    const workedOnFestivalSet = new Set<string>([
+      ...festivalAttendances.map((a) => a.staffId),
+      ...festivalPunches.map((p) => p.staffId).filter((id): id is string => Boolean(id)),
+    ]);
 
     await this.prisma.$transaction(async (tx) => {
       for (const emp of adjustment.employees) {
+        // If attendance/ESSL logs exist on festival day and this employee did not work, skip 9h carry-forward
+        if (workedOnFestivalSet.size > 0 && !workedOnFestivalSet.has(emp.staffId)) {
+          continue;
+        }
+
         if (!emp.appliedOnFestivalDay) {
           await tx.attendance.updateMany({
             where: { staffId: emp.staffId, date: adjustment.festivalDate },
