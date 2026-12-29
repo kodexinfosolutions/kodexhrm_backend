@@ -157,7 +157,7 @@ export class StaffService {
             employeeId,
             registrationNumber: data.registrationNumber,
             name: data.name,
-            email: data.email || null,
+            email: data.email?.trim() || null,
             phone: data.phone,
             alternatePhone: data.alternatePhone,
             designation: data.designation,
@@ -377,7 +377,7 @@ export class StaffService {
           data: {
             registrationNumber: data.registrationNumber,
             name: data.name,
-            email: data.email || null,
+            email: data.email?.trim() || null,
             phone: data.phone,
             alternatePhone: data.alternatePhone,
             designation: data.designation,
