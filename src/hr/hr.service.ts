@@ -3986,6 +3986,54 @@ export class HrService {
       data: { status: 'approved' },
     });
   }
+  async getWorkingDaysConfig() {
+    const row = await this.prisma.appSetting.findUnique({
+      where: { key: 'hr.workingDaysConfig' },
+    });
+    const parsed = row?.value ? (row.value as any) : {};
+    return {
+      weeklyOffDays: Array.isArray(parsed.weeklyOffDays) && parsed.weeklyOffDays.length > 0
+        ? parsed.weeklyOffDays
+        : ['0'],
+      monthlyOverrides:
+        parsed.monthlyOverrides && typeof parsed.monthlyOverrides === 'object'
+          ? parsed.monthlyOverrides
+          : {},
+      updatedBy: parsed.updatedBy || null,
+      updatedAt: parsed.updatedAt || row?.updatedAt || null,
+    };
+  }
+
+  async updateWorkingDaysConfig(
+    body: { weeklyOffDays?: string[]; monthlyOverrides?: Record<string, number> },
+    updatedBy?: string,
+  ) {
+    const current = await this.getWorkingDaysConfig();
+    const weeklyOffDays =
+      Array.isArray(body.weeklyOffDays) && body.weeklyOffDays.length > 0
+        ? body.weeklyOffDays.map(String)
+        : current.weeklyOffDays;
+    const monthlyOverrides =
+      body.monthlyOverrides && typeof body.monthlyOverrides === 'object'
+        ? body.monthlyOverrides
+        : current.monthlyOverrides;
+
+    const payload = {
+      weeklyOffDays,
+      monthlyOverrides,
+      updatedBy: updatedBy || 'admin',
+      updatedAt: new Date().toISOString(),
+    };
+
+    await this.prisma.appSetting.upsert({
+      where: { key: 'hr.workingDaysConfig' },
+      update: { value: payload as any },
+      create: { key: 'hr.workingDaysConfig', value: payload as any },
+    });
+
+    return payload;
+  }
+
   private getWorkingDaysInMonth(year: number, month: number): number {
     let count = 0;
     const daysInMonth = new Date(year, month, 0).getDate();

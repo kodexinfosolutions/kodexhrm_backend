@@ -581,4 +581,16 @@ export class HrController {
   getNonESIStaffReport(@Query('month') month?: string) {
     return this.hrService.getNonESIStaffReport(month);
   }
+
+  @Get('working-days-config')
+  @Permissions(Permission.HR_ATTENDANCE_READ)
+  getWorkingDaysConfig() {
+    return this.hrService.getWorkingDaysConfig();
+  }
+
+  @Put('working-days-config')
+  @Permissions(Permission.SETTINGS_UPDATE)
+  updateWorkingDaysConfig(@Body() body: any, @Req() req: any) {
+    return this.hrService.updateWorkingDaysConfig(body, req?.user?.email);
+  }
 }
