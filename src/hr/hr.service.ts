@@ -1064,8 +1064,8 @@ export class HrService {
     });
     const configuredWorkingDays = Number(
       workingDaysConfig?.monthlyOverrides?.[month] ||
-        hrSetting?.workingDaysPerMonth ||
-        this.getWorkingDaysInMonth(y, m),
+      hrSetting?.workingDaysPerMonth ||
+      this.getWorkingDaysInMonth(y, m),
     );
     const graceLimitMinutes = hrSetting?.gracePeriodMinutes ?? 60;
 
@@ -1941,18 +1941,18 @@ export class HrService {
         earningsBreakdown: newEarnings,
         ...(delta !== 0
           ? {
-              grossSalary: Number(payroll.grossSalary || 0) + delta,
-              netSalary: Number(payroll.netSalary || 0) + delta,
-              netPayRounded: Math.round(
-                Number(payroll.netPayRounded ?? payroll.netSalary ?? 0) +
-                  delta,
-              ),
-              bankCreditAmount: Math.round(
-                Number(payroll.bankCreditAmount ?? payroll.netSalary ?? 0) +
-                  delta,
-              ),
-              ctc: Number(payroll.ctc || 0) + delta,
-            }
+            grossSalary: Number(payroll.grossSalary || 0) + delta,
+            netSalary: Number(payroll.netSalary || 0) + delta,
+            netPayRounded: Math.round(
+              Number(payroll.netPayRounded ?? payroll.netSalary ?? 0) +
+              delta,
+            ),
+            bankCreditAmount: Math.round(
+              Number(payroll.bankCreditAmount ?? payroll.netSalary ?? 0) +
+              delta,
+            ),
+            ctc: Number(payroll.ctc || 0) + delta,
+          }
           : {}),
       },
       include: {
@@ -3238,12 +3238,12 @@ export class HrService {
       const eb =
         typeof p.earningsBreakdown === 'string'
           ? (() => {
-              try {
-                return JSON.parse(p.earningsBreakdown);
-              } catch {
-                return {};
-              }
-            })()
+            try {
+              return JSON.parse(p.earningsBreakdown);
+            } catch {
+              return {};
+            }
+          })()
           : (p.earningsBreakdown as Record<string, any>) || {};
       return (
         Number(eb['EXTRA_ALLOWANCE'] || 0) +
