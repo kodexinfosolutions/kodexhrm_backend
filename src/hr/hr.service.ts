@@ -11,6 +11,7 @@ import {
 } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { ShiftService } from '../shift/shift.service';
+import { PayrollCalculationService } from './services/payroll-calculation.service';
 import {
   MarkAttendanceDto,
   BulkMarkAttendanceDto,
@@ -96,6 +97,7 @@ export class HrService {
   constructor(
     private prisma: PrismaService,
     private shiftService: ShiftService,
+    private payrollCalc: PayrollCalculationService,
   ) { }
 
   async getStaffList() {
@@ -1055,10 +1057,16 @@ export class HrService {
     const endDate = new Date(y, m, 1);
 
     const statutorySettings = await this.getStatutorySettings();
+    const workingDaysConfig = await this.getWorkingDaysConfig();
     const hrSetting = await this.prisma.hrSetting.findFirst({
       where: { key: 'DEFAULT' },
-      select: { gracePeriodMinutes: true },
+      select: { gracePeriodMinutes: true, workingDaysPerMonth: true },
     });
+    const configuredWorkingDays = Number(
+      workingDaysConfig?.monthlyOverrides?.[month] ||
+        hrSetting?.workingDaysPerMonth ||
+        this.getWorkingDaysInMonth(y, m),
+    );
     const graceLimitMinutes = hrSetting?.gracePeriodMinutes ?? 60;
 
     const staffFilter: any = {
@@ -1138,7 +1146,7 @@ export class HrService {
         endDate,
       );
 
-      const totalSalaryDays = 30; // standard textile industry 30-day salary period
+      const totalSalaryDays = configuredWorkingDays;
       if (attendances.length === 0) {
         lopDays = extraApprovedLeaveLop;
         attendedDays = Math.max(0, totalSalaryDays - lopDays);
@@ -1323,69 +1331,13 @@ export class HrService {
         otherAllowances +
         attendanceBonus +
         busFareAllowance;
-      const grossSalary =
-        monthlyGrossFull + overtimeAmount + approvedBonusTotal;
-
-      // 5. LOP Deduction
-      const perDayGross = grossSalary / totalSalaryDays;
-      const lopDeduction = Math.round(lopDays * perDayGross);
-
-      // 6. Statutory Deductions
-      let pfDeduction = 0;
-      let employerPfContribution = 0;
-      const pfBase = basicSalary + da;
-      const pfEligible = statutory
-        ? statutory.pfEnabled !== false && !statutory.isStipend
-        : false;
-      if (statutorySettings.pfEnabled && pfEligible) {
-        const pfWage = Math.min(pfBase, statutorySettings.pfWageLimit);
-        pfDeduction = Math.round(
-          (pfWage * statutorySettings.pfEmployeeRate) / 100,
-        );
-        employerPfContribution = Math.round(
-          (pfWage * statutorySettings.pfEmployerRate) / 100,
-        );
-      }
-      deductionsBreakdown['PF'] = pfDeduction;
-      deductionsBreakdown['PROVIDENT_FUND'] = pfDeduction;
-      if (!pfEligible) {
-        deductionsBreakdown['PF'] = 0;
-        deductionsBreakdown['PROVIDENT_FUND'] = 0;
-      }
-
-      let esiDeduction = 0;
-      let employerEsiContribution = 0;
-      // ESI Base = Basic + DA + HRA (excludes overtime, bonus, etc.)
-      const esiBase = basicSalary + da + hra;
-      const dailyEsiWage = esiBase / totalSalaryDays;
-      const esiEligible = statutory
-        ? statutory.esiEnabled !== false && !statutory.isStipend
-        : false;
-      if (
-        statutorySettings.esiEnabled &&
-        esiEligible &&
-        dailyEsiWage >= statutorySettings.esiDailyWageThreshold
-      ) {
-        if (esiBase <= statutorySettings.esiWageLimit) {
-          esiDeduction = Math.round(
-            (esiBase * statutorySettings.esiEmployeeRate) / 100,
-          );
-          employerEsiContribution = Math.round(
-            (esiBase * statutorySettings.esiEmployerRate) / 100,
-          );
-        }
-      }
-      deductionsBreakdown['ESI'] = esiDeduction;
-      if (!esiEligible) {
-        deductionsBreakdown['ESI'] = 0;
-        deductionsBreakdown['ESI_DEDUCTION'] = 0;
-      }
-
-      // Professional Tax (PT) - Deducted directly from Gross Salary
-      const ptDeduction = statutorySettings.ptEnabled && grossSalary > 0
-        ? statutorySettings.ptAmount
-        : 0;
-      if (ptDeduction > 0) deductionsBreakdown['PT'] = ptDeduction;
+      // 5 & 6. Prepare deductions before centralized calculation
+      const transportDeduction =
+        (deductionsBreakdown['TRANSPORT'] || 0) +
+        (deductionsBreakdown['BUS_FARE'] || 0);
+      const lunchDeduction = deductionsBreakdown['LUNCH'] || 0;
+      const otherDeductions = deductionsBreakdown['OTHER_DEDUCTION'] || 0;
+      const tdsDeduction = deductionsBreakdown['TDS'] || 0;
 
       // 7. Loans & Advances
       let loanEMIDeduction = 0;
@@ -1472,31 +1424,67 @@ export class HrService {
       }
       if (advanceDeduction > 0) deductionsBreakdown['ADVANCE'] = advanceDeduction;
 
-      const transportDeduction =
-        (deductionsBreakdown['TRANSPORT'] || 0) +
-        (deductionsBreakdown['BUS_FARE'] || 0);
-      const lunchDeduction = deductionsBreakdown['LUNCH'] || 0;
-      const otherDeductions = deductionsBreakdown['OTHER_DEDUCTION'] || 0;
-      const tdsDeduction = deductionsBreakdown['TDS'] || 0;
+      const presentDaysForCalc = Math.max(0, totalSalaryDays - lopDays);
+      const calc = this.payrollCalc.calculate({
+        monthlyGross: monthlyGrossFull,
+        monthlyBasic: basicSalary,
+        monthlyDa: da,
+        monthlyHra: hra,
+        configuredWorkingDays: totalSalaryDays,
+        presentDays: presentDaysForCalc,
+        halfDays: 0,
+        overtimeAmount,
+        approvedBonus: approvedBonusTotal,
+        pfConfig: {
+          enabled: statutorySettings.pfEnabled,
+          employeeRate: statutorySettings.pfEmployeeRate,
+          employerRate: statutorySettings.pfEmployerRate,
+          wageLimit: statutorySettings.pfWageLimit,
+        },
+        esiConfig: {
+          enabled: statutorySettings.esiEnabled,
+          employeeRate: statutorySettings.esiEmployeeRate,
+          employerRate: statutorySettings.esiEmployerRate,
+          wageLimit: statutorySettings.esiWageLimit,
+          dailyWageThreshold: statutorySettings.esiDailyWageThreshold,
+        },
+        ptConfig: {
+          enabled: statutorySettings.ptEnabled,
+          amount: statutorySettings.ptAmount,
+        },
+        employeeEligibility: {
+          pfEligible: statutory ? statutory.pfEnabled === true : false,
+          esiEligible: statutory ? statutory.esiEnabled === true : false,
+          isStipend: statutory?.isStipend === true,
+        },
+        otherDeductions,
+        advanceDeduction,
+        loanEMIDeduction,
+        transportDeduction,
+        lunchDeduction,
+        tdsDeduction,
+      });
 
-      const totalDeductions =
-        lopDeduction +
-        pfDeduction +
-        esiDeduction +
-        ptDeduction +
-        tdsDeduction +
-        transportDeduction +
-        lunchDeduction +
-        loanEMIDeduction +
-        advanceDeduction +
-        otherDeductions;
+      const lopDeduction = calc.lopDeduction;
+      const pfBase = calc.pfBase;
+      const pfDeduction = calc.employeePf;
+      const employerPfContribution = calc.employerPf;
+      const esiBase = calc.esiBase;
+      const esiDeduction = calc.employeeEsi;
+      const employerEsiContribution = calc.employerEsi;
+      const ptDeduction = calc.ptDeduction;
 
-      const netSalary = Math.max(0, grossSalary - totalDeductions);
+      deductionsBreakdown['PF'] = pfDeduction;
+      deductionsBreakdown['PROVIDENT_FUND'] = pfDeduction;
+      deductionsBreakdown['ESI'] = esiDeduction;
+      if (ptDeduction > 0) deductionsBreakdown['PT'] = ptDeduction;
+
+      const grossSalary = calc.earnedGross;
+      const totalDeductions = calc.totalEmployeeDeductions;
+      const netSalary = calc.netPayable;
       const netPayRounded = Math.round(netSalary);
       const bankCreditAmount = netPayRounded;
-      const ctc = Math.round(
-        grossSalary + employerPfContribution + employerEsiContribution,
-      );
+      const ctc = calc.ctc;
 
       const payroll = await this.prisma.payroll.upsert({
         where: { staffId_month: { staffId: staff.id, month } },

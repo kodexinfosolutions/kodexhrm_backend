@@ -10,6 +10,7 @@ import { OvertimeCalculationService } from './services/overtime-calculation.serv
 import { FestivalAdjustmentService } from './services/festival-adjustment.service';
 import { HolidayService } from './services/holiday.service';
 import { SalaryCalculationService } from './services/salary-calculation.service';
+import { PayrollCalculationService } from './services/payroll-calculation.service';
 
 @Module({
   imports: [ShiftModule],
@@ -23,6 +24,7 @@ import { SalaryCalculationService } from './services/salary-calculation.service'
     FestivalAdjustmentService,
     HolidayService,
     SalaryCalculationService,
+    PayrollCalculationService,
   ],
   exports: [
     HrService,
@@ -32,6 +34,7 @@ import { SalaryCalculationService } from './services/salary-calculation.service'
     FestivalAdjustmentService,
     HolidayService,
     SalaryCalculationService,
+    PayrollCalculationService,
   ],
 })
 export class HrModule {}
